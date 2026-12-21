@@ -13,6 +13,7 @@ open OzmaDB.OzmaQL.Arguments
 open OzmaDB.OzmaQL.Compile
 open OzmaDB.OzmaQL.Query
 open OzmaDB.OzmaQL.Chunk
+open OzmaDB.OzmaQL.UsedReferences
 open OzmaDB.Permissions.Types
 open OzmaDB.Permissions.Apply
 open OzmaDB.Permissions.View
@@ -65,6 +66,30 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
         | Some(None, role) ->
             let appliedDb = applyPermissions ctx.Layout role compiled.UsedDatabase
             applyRoleViewExpr ctx.Layout appliedDb compiled
+
+let private readDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
+    seq {
+        yield! Map.keys compiled.UsedDatabase
+        match getReadRoleWithRef roleType with
+        | None -> ()
+        | Some(_, role) ->
+            for KeyValue(root, _) in compiled.UsedDatabase do
+                match Map.tryFind root role.Flattened.Entities with
+                | None -> ()
+                | Some allowed ->
+                    for KeyValue(roleRef, access) in allowed.Roles do
+                        match ctx.Permissions.Find roleRef with
+                        | Some(Ok source) ->
+                            for entity in Map.keys access.Children do
+                                match source.Permissions.FindEntity entity with
+                                | Some(Ok permission) ->
+                                    for db in Map.values permission.UsedDatabases do
+                                        yield! flattenUsedDatabase ctx.Layout db |> Map.keys
+                                | _ -> ()
+                        | _ -> ()
+    }
+    |> Seq.distinct
+    |> Seq.toArray
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with
@@ -178,6 +203,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         return
                             Ok
                                 { Info = uv.Info
+                                  Realtime = ctx.Realtime.Snapshot(ctx.SchemaVersion, Seq.empty)
                                   ConstAttributes = uv.ConstAttributes.Attributes
                                   ConstColumnAttributes = uv.ConstAttributes.ColumnAttributes
                                   ConstArgumentAttributes = uv.ConstAttributes.ArgumentAttributes }
@@ -307,6 +333,9 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
 
+                        // Capture before execution so a concurrent commit cannot be missed on subscribe.
+                        let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
+                        let snapshot = ctx.Realtime.Snapshot(ctx.SchemaVersion, dependencies)
                         let getResult info (res: ExecutingViewExpr) =
                             task {
                                 let! rows = res.Rows.ToArrayAsync(ctx.CancellationToken)
@@ -341,6 +370,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         return
                             Ok
                                 { Info = uv.Info
+                                  Realtime = snapshot
                                   Result = res
                                   DeferredRequestLinesNumber = deferRequestLinesNumber }
                     with

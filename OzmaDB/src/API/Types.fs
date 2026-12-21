@@ -102,6 +102,9 @@ type IContext =
     inherit IDisposable
     inherit IAsyncDisposable
 
+    abstract member Realtime: Realtime.Feed
+    abstract member SchemaVersion: int
+    abstract member MarkChanged: ResolvedEntityRef -> unit
     abstract member Transaction: DatabaseTransaction
     abstract member Preload: Preload
     abstract member TransactionId: int
@@ -365,7 +368,8 @@ type ExecutedViewExpr =
 
 [<NoEquality; NoComparison>]
 type UserViewEntriesResponse =
-    { Info: UserViewInfo
+    { Realtime: Realtime.Snapshot
+      Info: UserViewInfo
       Result: ExecutedViewExpr
       // Set when the view uses `request_lines_number()` but the client asked to defer counting;
       // attributes are returned with a `NULL` count and the client is expected to fetch it separately.
@@ -381,7 +385,8 @@ type UserViewEntriesResponse =
 
 [<NoEquality; NoComparison>]
 type UserViewInfoResponse =
-    { Info: UserViewInfo
+    { Realtime: Realtime.Snapshot
+      Info: UserViewInfo
       ConstAttributes: ExecutedAttributesMap
       ConstColumnAttributes: ExecutedAttributesMap[]
       ConstArgumentAttributes: Map<ArgumentName, ExecutedAttributesMap> }

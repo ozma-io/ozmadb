@@ -351,7 +351,7 @@ type ContextCacheParams =
       EventLogger: EventLogger
       JSHostSettings: JSHostSettings }
 
-type ContextCacheStore(cacheParams: ContextCacheParams) =
+type ContextCacheStore(cacheParams: ContextCacheParams, realtime: Realtime.Feed) =
     let preload = cacheParams.Preload.Preload
     let logger = cacheParams.LoggerFactory.CreateLogger<ContextCacheStore>()
     // A miss here means recompiling the query from scratch, which is by far the most
@@ -1203,6 +1203,7 @@ for insert into
                                 | Some newState ->
                                     clearCaches ()
                                     cachedState <- Some newState
+                                    realtime.Migrate(newState.Version)
                             }
 
                     return! getCachedState cancellationToken
@@ -1223,6 +1224,7 @@ for insert into
                             | Some newState ->
                                 clearCaches ()
                                 cachedState <- Some newState
+                                realtime.Migrate(newState.Version)
                         }
 
                 return! getCachedState cancellationToken
@@ -1764,6 +1766,7 @@ for insert into
                                 Some
                                     { Version = newVersion
                                       Context = newState }
+                            realtime.Migrate(newVersion)
                         finally
                             ignore <| cachedStateLock.Release()
                     }
@@ -1836,6 +1839,7 @@ for insert into
                     }
 
 
+                let changes = System.Collections.Generic.HashSet<ResolvedEntityRef>()
                 let mutable needMigration = false
 
                 // Rollback of the request transaction undoes everything done here, including the advisory lock.
@@ -1904,6 +1908,7 @@ for insert into
                             else
                                 do! runCommitCallbacks oldState.Context.Layout
                                 let! _ = transaction.Commit(cancellationToken)
+                                if changes.Count > 0 then realtime.Publish changes
                                 return Ok()
                         with
                         | :? ContextException as e ->
@@ -1971,6 +1976,12 @@ for insert into
 
                 return
                     { new IContext with
+                        member this.Realtime = realtime
+                        member this.SchemaVersion = oldState.Version
+                        member this.MarkChanged entity =
+                            match oldState.Context.Layout.FindEntity entity with
+                            | Some e -> changes.Add e.Root |> ignore
+                            | None -> ()
                         member this.Transaction = transaction
                         member this.TransactionId = transactionId
                         member this.TransactionTime = transactionTime

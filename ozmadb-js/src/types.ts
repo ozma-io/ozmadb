@@ -315,12 +315,19 @@ export interface IExecutedViewExpr {
  * User view API responses.
  */
 
+export interface IRealtimeSnapshot {
+  schema: number
+  topics: Record<string, number>
+}
+
 export interface IViewExprResult {
+  realtime?: IRealtimeSnapshot
   info: IResultViewInfo
   result: IExecutedViewExpr
 }
 
 export interface IViewInfoResult {
+  realtime?: IRealtimeSnapshot
   info: IResultViewInfo
   constAttributes: AttributesMap
   constColumnAttributes: AttributesMap[]

@@ -159,6 +159,7 @@
     <Compile Include="src/Operations/Preload.fs" />
     <Compile Include="src/Operations/SaveRestore.fs" />
 
+    <Compile Include="src/API/Realtime.fs" />
     <Compile Include="src/API/Types.fs" />
     <Compile Include="src/API/JavaScript.fs" />
     <Compile Include="src/API/ContextCache.fs" />
@@ -177,6 +178,7 @@
     <Compile Include="src/HTTP/LongRunning.fs" />
     <Compile Include="src/HTTP/Utils.fs" />
     <Compile Include="src/HTTP/Info.fs" />
+    <Compile Include="src/HTTP/Realtime.fs" />
     <Compile Include="src/HTTP/Views.fs" />
     <Compile Include="src/HTTP/Entities.fs" />
     <Compile Include="src/HTTP/Actions.fs" />
