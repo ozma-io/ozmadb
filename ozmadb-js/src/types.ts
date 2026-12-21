@@ -316,6 +316,7 @@ export interface IExecutedViewExpr {
  */
 
 export interface IRealtimeSnapshot {
+  cursor?: string
   schema: number
   topics: Record<string, number>
 }
