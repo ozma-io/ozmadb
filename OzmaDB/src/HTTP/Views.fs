@@ -23,6 +23,7 @@ type UserViewHTTPRequest =
       NoAttributes: bool
       NoTracking: bool
       NoPuns: bool
+      RealtimeRows: bool
       DeferRequestLinesNumber: bool
       Chunk: SourceQueryChunk option
       PretendRole: ResolvedEntityRef option
@@ -102,9 +103,12 @@ let viewsApi (serviceProvider: IServiceProvider) : Endpoint list =
               Chunk = httpReq.Chunk
               Flags = Some flags }
 
-        let job api =
-            setPretendUser api httpReq.PretendUser (fun () ->
-                setPretendRole api httpReq.PretendRole (fun () -> returnView api req))
+        let job (api: IOzmaDBAPI) =
+            if httpReq.RealtimeRows && httpReq.PretendUser.IsNone && httpReq.PretendRole.IsNone then
+                OzmaDB.HTTP.Realtime.initialView api req
+            else
+                setPretendUser api httpReq.PretendUser (fun () ->
+                    setPretendRole api httpReq.PretendRole (fun () -> returnView api req))
 
         utils.PerformReadJob job
 
@@ -256,7 +260,7 @@ let viewsApi (serviceProvider: IServiceProvider) : Endpoint list =
                 route "/anonymous/info" <| withGetAnonymousView getViewInfo
                 route "/anonymous/explain" <| withGetAnonymousView getViewExplain ]
           POST
-              [ route "/realtime-ticket" (utils.PerformReadJob OzmaDB.HTTP.Realtime.ticket)
+              [ route "/realtime-ticket" (OzmaDB.HTTP.Realtime.ticket utils)
                 route "/anonymous/entries" <| withPostAnonymousView postSelectFromView
                 route "/anonymous/info" <| withPostAnonymousView postViewInfo
                 route "/anonymous/explain" <| withPostAnonymousView postViewExplain ]

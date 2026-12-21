@@ -865,6 +865,46 @@ type HttpJobUtils
         withInstanceContext (fun ictx next ->
             checkRateLimit prefix getLimits ictx.Instance (runJobWithApi true ictx f next))
 
+    // Capture only identity and routing data, never the request or its database context.
+    member _.RealtimeReader(ctx: HttpContext) =
+        let instanceName =
+            match ctx.Request.Headers.TryGetValue("X-OzmaDB-Instance") with
+            | true, values when not (Seq.isEmpty values) -> Seq.last values
+            | _ -> ctx.Request.Host.Host
+
+        let clientId =
+            match ctx.User.FindFirstValue ClaimTypes.NameIdentifier with
+            | null -> getIpAddress ctx
+            | id -> id
+
+        let user =
+            match ctx.User.FindFirstValue "azp" with
+            | null -> None
+            | client -> Some(getUserTokenInfo client (Option.ofObj (ctx.User.FindFirstValue ClaimTypes.Email)) ctx)
+
+        fun language theme f ct ->
+            task {
+                match! instancesSource.GetInstance instanceName ct with
+                | None -> ()
+                | Some inst ->
+                    use _ = inst
+
+                    let identity =
+                        match user with
+                        | Some info when not inst.DisableSecurity -> getInstanceContext inst info
+                        | _ -> getAnonymousInstanceContext inst
+
+                    if
+                        (inst.Published || identity.IsRoot)
+                        && (identity.IsRoot || identity.CanRead || user.IsSome)
+                    then
+                        let! allowed = rateLimiter.AllowRealtimeRead(clientId, inst.ReadRateLimitsPerUser, ct)
+
+                        if allowed then
+                            let! _ = runWithApi false identity language theme f ct
+                            ()
+            }
+
     member this.HybridLocalTimeout = options.Value.HybridLocalTimeout
 
     member this.WithUser(f: UserTokenInfo -> HttpHandler) : HttpHandler = withUser f

@@ -162,6 +162,7 @@ export interface ITransportOpts {
 export interface IInfoRequestOpts extends ITransportOpts {}
 
 export interface IEntriesRequestOpts extends ITransportOpts {
+  realtimeRows?: boolean
   chunk?: IQueryChunk
   pretendUser?: string
   pretendRole?: IEntityRef

@@ -6,7 +6,8 @@ open OzmaDB.OzmaQL.AST
 
 type Snapshot =
     { Schema: int
-      Topics: Map<string, int64> }
+      Topics: Map<string, int64>
+      Cursor: string option }
 
 // One feed per database. Never expose entity names or row data on the socket.
 type Feed() =
@@ -32,6 +33,7 @@ type Feed() =
                 schema <- Some version
 
             { Schema = version
+              Cursor = None
               Topics =
                 entities
                 |> Seq.map (fun e -> let id = topic e in id, revisions.[id])
@@ -40,6 +42,7 @@ type Feed() =
     member _.Current(keys: string[]) =
         lock ids (fun () ->
             { Schema = defaultArg schema 0
+              Cursor = None
               Topics =
                 keys
                 |> Seq.map (fun id ->
