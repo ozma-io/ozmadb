@@ -45,7 +45,7 @@ type InstancesCacheStore(cacheParams: InstancesCacheParams) =
               EventLogger = cacheParams.EventLogger
               JSHostSettings = cacheParams.JSHostSettings }
 
-        let feed = knownConnections.GetOrAdd(connectionString, fun _ -> Realtime.Feed())
+        let feed = knownConnections.GetOrAdd(connectionString, (fun _ -> Realtime.Feed()))
         Task.FromResult <| ContextCacheStore(cacheParams, feed)
 
     let instanceCreator = ItemCreator createInstance

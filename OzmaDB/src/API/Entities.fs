@@ -177,19 +177,24 @@ type EntitiesAPI(api: IOzmaDBAPI) =
     // Foreign-key actions run inside PostgreSQL and don't pass through DeleteEntry.
     let markDeleted entityRef =
         let visited = System.Collections.Generic.HashSet<ResolvedEntityRef>()
+
         let rec visit entityRef =
             if visited.Add entityRef then
                 ctx.MarkChanged entityRef
+
                 match ctx.Layout.FindEntity entityRef with
                 | None -> ()
                 | Some entity ->
-                    for child in Map.keys entity.Children do visit child
+                    for child in Map.keys entity.Children do
+                        visit child
+
                     for KeyValue(field, action) in entity.ReferencingFields do
                         match action with
                         | RDACascade -> visit field.Entity
                         | RDASetNull
                         | RDASetDefault -> ctx.MarkChanged field.Entity
                         | RDANoAction -> ()
+
         visit entityRef
 
     let shouldElevateTrigger (ref: TriggerRef) =
@@ -581,6 +586,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                             | Ok responses ->
                                 if not <| Array.isEmpty responses then
                                     ctx.MarkChanged req.Entity
+
                                     if entity.TriggersMigration then
                                         ctx.ScheduleMigration()
 
