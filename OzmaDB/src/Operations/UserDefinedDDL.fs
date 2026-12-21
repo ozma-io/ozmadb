@@ -94,6 +94,60 @@ let private loadUserFunctions (transaction: DatabaseTransaction) (cancellationTo
             return [||]
     }
 
+let private missingUserFunctions (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
+    task {
+        let! exists = registryTablesExist transaction cancellationToken
+
+        if not exists then
+            return [||]
+        else
+            let sql =
+                """select s.name, f.name, f.signature, f.ddl
+                   from public.user_functions f
+                   join public.schemas s on s.id = f.schema_id
+                   where f.enabled and not exists (
+                       select 1 from pg_catalog.pg_proc p
+                       where p.oid = pg_catalog.to_regprocedure(pg_catalog.format('%I.%I%s', s.name, f.name, f.signature))
+                         and p.prokind = 'f')
+                   order by f.priority, s.name, f.name, f.signature"""
+
+            let decode = function
+                | [| SQL.VString schema; SQL.VString name; SQL.VString signature; SQL.VString ddl |] ->
+                    struct (schema, name, signature, ddl)
+                | _ -> failwith "Invalid function registry row"
+
+            return!
+                transaction.Connection.Query.ExecuteQuery sql Map.empty cancellationToken
+                <| fun _ rows -> task { return! rows.Select(decode).ToArrayAsync(cancellationToken) }
+    }
+
+let hasMissingUserFunctions transaction cancellationToken =
+    task {
+        let! missing = missingUserFunctions transaction cancellationToken
+        return not (Array.isEmpty missing)
+    }
+
+// The caller holds the migration lock. Let any error abort the entire startup transaction.
+let restoreMissingUserFunctions (transaction: DatabaseTransaction) cancellationToken =
+    task {
+        let! missing = missingUserFunctions transaction cancellationToken
+
+        for struct (schema, name, signature, ddl) in missing do
+            try
+                let! _ = transaction.Connection.Query.ExecuteNonQuery ddl Map.empty cancellationToken
+                ()
+            with e ->
+                raisefWithInner Exception e "Failed to restore registered function %s.%s%s" schema name signature
+
+        if not (Array.isEmpty missing) then
+            let! remaining = missingUserFunctions transaction cancellationToken
+
+            for struct (schema, name, signature, _) in remaining do
+                failwithf "Registered function %s.%s%s is still missing after recovery" schema name signature
+
+        return missing.Length
+    }
+
 let getProtectedUserFunctions
     (transaction: DatabaseTransaction)
     (cancellationToken: CancellationToken)

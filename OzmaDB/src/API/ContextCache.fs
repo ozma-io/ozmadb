@@ -1166,7 +1166,14 @@ for insert into
                         task {
                             let! databaseVersion = getDatabaseVersion transaction cancellationToken
 
-                            if databaseVersion = Some currentDatabaseVersion then
+                            // A warm start skips migrations unless the registry needs repair under the migration lock.
+                            let! needsMigration =
+                                if databaseVersion = Some currentDatabaseVersion then
+                                    hasMissingUserFunctions transaction cancellationToken
+                                else
+                                    Task.FromResult true
+
+                            if not needsMigration then
                                 match! rebuildFromDatabase transaction ver cancellationToken with
                                 | None -> ()
                                 | Some newState -> cachedState <- Some newState
