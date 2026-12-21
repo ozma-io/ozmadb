@@ -105,14 +105,15 @@ let updateTriggers
                 }
 
         // Remove tasks for triggers that no longer exist.
-        // time_trigger_tasks has no FK to public.triggers, so we clean up manually.
+        // All four names are non-null. Comparing pairs avoids a correlated delete
+        // that PGRust cannot execute during a cold rebuild.
         let cleanupSql =
             """
-DELETE FROM public.time_trigger_tasks ttt
-WHERE NOT EXISTS (
-    SELECT 1 FROM public.triggers t
-    JOIN public.schemas s ON t.schema_id = s.id
-    WHERE s.name = ttt.trigger_schema AND t.name = ttt.trigger_name
+delete from public.time_trigger_tasks ttt
+where (ttt.trigger_schema, ttt.trigger_name) not in (
+    select s.name, t.name
+    from public.triggers t
+    join public.schemas s on t.schema_id = s.id
 )
 """
 
