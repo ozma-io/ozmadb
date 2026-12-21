@@ -702,6 +702,7 @@ let private setupApp (app: IApplicationBuilder) =
         // We hack into AspNetCoreRateLimit later, don't add middleware here!
         // .UseClientRateLimiting()
         .UseGiraffeErrorHandler(errorHandler)
+        .UseWebSockets()
         .UseRouting()
         .UseEndpoints(configureEndpoints)
         .UseGiraffe(notFoundHandler)

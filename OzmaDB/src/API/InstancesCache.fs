@@ -21,7 +21,8 @@ type InstancesCacheParams =
 
 type InstancesCacheStore(cacheParams: InstancesCacheParams) =
     let hashedPreload = HashedPreload cacheParams.Preload
-    let knownConnections = ConcurrentDictionary<string, unit>()
+    // Live sockets can outlast eviction of a compiled context.
+    let knownConnections = ConcurrentDictionary<string, Realtime.Feed>()
 
     // FIXME: random values
     let instancesMemCache =
@@ -44,12 +45,12 @@ type InstancesCacheStore(cacheParams: InstancesCacheParams) =
               EventLogger = cacheParams.EventLogger
               JSHostSettings = cacheParams.JSHostSettings }
 
-        Task.FromResult <| ContextCacheStore cacheParams
+        let feed = knownConnections.GetOrAdd(connectionString, fun _ -> Realtime.Feed())
+        Task.FromResult <| ContextCacheStore(cacheParams, feed)
 
     let instanceCreator = ItemCreator createInstance
 
     member this.GetContextCache(connectionString: string) =
-        ignore <| knownConnections.TryAdd(connectionString, ())
         instancesMemIndex.GetItem(connectionString, instanceCreator)
 
     member this.KnownConnectionStrings = knownConnections.Keys :> seq<string>

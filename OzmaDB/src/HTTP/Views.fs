@@ -251,11 +251,13 @@ let viewsApi (serviceProvider: IServiceProvider) : Endpoint list =
 
     let viewsApi =
         [ GET
-              [ route "/anonymous/entries" <| withGetAnonymousView getSelectFromView
+              [ route "/realtime" OzmaDB.HTTP.Realtime.connect
+                route "/anonymous/entries" <| withGetAnonymousView getSelectFromView
                 route "/anonymous/info" <| withGetAnonymousView getViewInfo
                 route "/anonymous/explain" <| withGetAnonymousView getViewExplain ]
           POST
-              [ route "/anonymous/entries" <| withPostAnonymousView postSelectFromView
+              [ route "/realtime-ticket" (utils.PerformReadJob OzmaDB.HTTP.Realtime.ticket)
+                route "/anonymous/entries" <| withPostAnonymousView postSelectFromView
                 route "/anonymous/info" <| withPostAnonymousView postViewInfo
                 route "/anonymous/explain" <| withPostAnonymousView postViewExplain ]
 
