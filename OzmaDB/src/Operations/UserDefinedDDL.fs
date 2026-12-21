@@ -12,6 +12,7 @@ open OzmaDB.Connection
 open OzmaDB.SQL.Query
 
 module SQL = OzmaDB.SQL.AST
+module SQL = OzmaDB.SQL.DDL
 
 let private registryMissing (e: exn) =
     match e with
@@ -112,6 +113,13 @@ let getProtectedUserFunctions
                 objRef)
             |> Set.ofSeq
     }
+
+// Registered functions are managed by their DDL, not by the generated layout.
+let protectUserFunctions (protectedFunctions: Set<SQL.SchemaObject>) (plan: SQL.SchemaOperation[]) =
+    plan
+    |> Array.filter (function
+        | SQL.SODropFunction(funcRef, _) when Set.contains funcRef protectedFunctions -> false
+        | _ -> true)
 
 let applyUserDefinedDDL (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) : Task =
     task {

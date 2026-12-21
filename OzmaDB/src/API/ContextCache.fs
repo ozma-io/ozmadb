@@ -1360,9 +1360,7 @@ for insert into
 
                         let migration =
                             planDatabaseMigration oldState.Context.UserMeta wantedLayoutMeta
-                            |> Array.filter (function
-                                | SQL.SODropFunction(funcRef, _) when Set.contains funcRef protectedFunctions -> false
-                                | _ -> true)
+                            |> protectUserFunctions protectedFunctions
 
                         if executeDDL then
                             try
