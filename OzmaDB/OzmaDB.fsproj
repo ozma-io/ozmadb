@@ -142,6 +142,7 @@
     <Compile Include="src/UserViews/Schema.fs" />
     <Compile Include="src/UserViews/DryRun.fs" />
 
+    <Compile Include="src/Operations/Changes.fs" />
     <Compile Include="src/Operations/Entity.fs" />
     <Compile Include="src/Operations/Domain.fs" />
     <Compile Include="src/Operations/Command.fs" />
@@ -165,6 +166,8 @@
     <Compile Include="src/API/ContextCache.fs" />
     <Compile Include="src/API/InstancesCache.fs" />
     <Compile Include="src/API/Request.fs" />
+    <Compile Include="src/API/RealtimePlan.fs" />
+    <Compile Include="src/API/Incremental.fs" />
     <Compile Include="src/API/UserViews.fs" />
     <Compile Include="src/API/Entities.fs" />
     <Compile Include="src/API/SaveRestore.fs" />

@@ -722,18 +722,20 @@ let convertQueryExecutionException (layout: Layout) (e: QueryExecutionException)
     | None -> UVEExecution(fullUserMessage e)
     | Some e -> UVEIntegrity e
 
-let runViewExpr
+let runViewExprWithCount
     (connection: QueryConnection)
     (layout: Layout)
     (viewExpr: CompiledViewExpr)
+    (knownTotal: int option)
     (comments: string option)
     (arguments: ArgumentValuesMap)
     (cancellationToken: CancellationToken)
     (processFunc: ExecutedViewInfo -> ExecutingViewExpr -> Task<'a>)
-    : Task<'a> =
+    : Task<'a * int option> =
     task {
         try
             let parameters = prepareArguments viewExpr.Query.Arguments arguments
+            let mutable total = knownTotal
             let prefix = convertComments comments
 
             do! setPragmas connection viewExpr.Pragmas cancellationToken
@@ -845,10 +847,10 @@ let runViewExpr
                         // Sharing forces PostgreSQL to materialize and sort the whole unlimited set
                         // for both branches, which discards any index that could satisfy
                         // `ORDER BY ... LIMIT` on the rows query on its own.
-                        let countQuery = getTotalRowsCountQuery baseExpr
-
-                        let! totalRows =
+                        let countRows () =
                             task {
+                                let countQuery = getTotalRowsCountQuery baseExpr
+
                                 match!
                                     connection.ExecuteRowValuesQuery (prefix + countQuery) parameters cancellationToken
                                 with
@@ -858,6 +860,13 @@ let runViewExpr
                                     | None -> return failwith "Unexpected empty request_lines_number count row columns"
                                     | Some(_, _, value) -> return SQL.parseSmallIntValue value
                             }
+
+                        let! totalRows =
+                            match knownTotal with
+                            | Some n -> Task.FromResult n
+                            | None -> countRows ()
+
+                        total <- Some totalRows
 
                         let! (info, rowsArr) =
                             connection.ExecuteQuery
@@ -883,12 +892,20 @@ let runViewExpr
                     }
 
             do! unsetPragmas connection viewExpr.Pragmas cancellationToken
-            return ret
+            return (ret, total)
         with
         | :? QueryExecutionException as e ->
             let details = convertQueryExecutionException layout e
             return raise <| UserViewExecutionException(details, e)
         | :? ArgumentCheckException as e -> return raise <| UserViewExecutionException(UVEArgument e.Details, e)
+    }
+
+let runViewExpr connection layout viewExpr comments arguments cancellationToken processFunc =
+    task {
+        let! result, _ =
+            runViewExprWithCount connection layout viewExpr None comments arguments cancellationToken processFunc
+
+        return result
     }
 
 type ExplainedQuery =

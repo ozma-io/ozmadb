@@ -1840,7 +1840,9 @@ for insert into
                     }
 
 
-                let changes = System.Collections.Generic.HashSet<ResolvedEntityRef>()
+                let changes =
+                    OzmaDB.Operations.Changes.ChangeSet(fun root -> realtime.Watched(oldState.Version, root))
+
                 let mutable needMigration = false
 
                 // Rollback of the request transaction undoes everything done here, including the advisory lock.
@@ -1911,7 +1913,7 @@ for insert into
                                 let! _ = transaction.Commit(cancellationToken)
 
                                 if changes.Count > 0 then
-                                    realtime.Publish changes
+                                    realtime.Publish(oldState.Version, changes)
 
                                 return Ok()
                         with
@@ -1967,6 +1969,10 @@ for insert into
                          ignore <| jsEngine.Force()
                          oldState.Context.TriggerScripts.GetValue runtime.Value)
 
+                // Pin revisions before the first statement takes the serializable snapshot.
+                // A later commit must remain visible to the next subscription refresh.
+                let realtimeCheckpoint = realtime.Checkpoint
+
                 let! systemInfo =
                     transaction.Connection.Query.ExecuteRowValuesQuery
                         "SELECT transaction_timestamp(), txid_current()"
@@ -1981,12 +1987,10 @@ for insert into
                 return
                     { new IContext with
                         member this.Realtime = realtime
+                        member this.RealtimeCheckpoint = realtimeCheckpoint
                         member this.SchemaVersion = oldState.Version
 
-                        member this.MarkChanged entity =
-                            match oldState.Context.Layout.FindEntity entity with
-                            | Some e -> changes.Add e.Root |> ignore
-                            | None -> ()
+                        member this.Changes = changes
 
                         member this.Transaction = transaction
                         member this.TransactionId = transactionId

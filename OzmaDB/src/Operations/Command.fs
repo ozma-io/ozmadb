@@ -1,5 +1,6 @@
 module OzmaDB.Operations.Command
 
+open System.Linq
 open System.Threading
 open System.Threading.Tasks
 open FSharpPlus
@@ -152,8 +153,36 @@ let private hasTriggers (typ: TriggerType) (triggers: MergedTriggersTime) =
         && (Map.containsKey MUFAll triggers.OnUpdateFields || checkFields ())
     | TTDelete -> not <| Array.isEmpty triggers.OnDelete
 
+type CommandEffect =
+    | NoChanges
+    | CapturedChanges
+    | UnknownChanges
+
+let private captureCommand connection (changes: Changes.ChangeSet) (layout: Layout) expr =
+    let prepare (table: SQL.OperationTable) from kind rewrite =
+        let annotation = table.Extra :?> RealEntityAnnotation
+        let entity = layout.FindEntity annotation.RealEntity |> Option.get
+
+        changes.Watched entity.Root
+        |> Option.map (fun watched ->
+            let capture = Changes.capture connection changes entity table from kind watched
+            let id = Changes.returningColumn (SQL.operationTableRef table) sqlFunId
+            rewrite (Array.append [| id |] capture.Columns), capture)
+
+    // A top-level returning list cannot account for writes in a CTE.
+    match expr with
+    | SQL.DEInsert insert when insert.CTEs.IsNone && insert.OnConflict.IsNone && Array.isEmpty insert.Returning ->
+        prepare insert.Table None Changes.Inserted (fun cols -> SQL.DEInsert { insert with Returning = cols })
+    | SQL.DEUpdate update when update.CTEs.IsNone && Array.isEmpty update.Returning ->
+        prepare update.Table update.From (Changes.updateKind update.Assignments) (fun cols ->
+            SQL.DEUpdate { update with Returning = cols })
+    | SQL.DEDelete delete when delete.CTEs.IsNone && Array.isEmpty delete.Returning ->
+        prepare delete.Table None Changes.Deleted (fun cols -> SQL.DEDelete { delete with Returning = cols })
+    | _ -> None
+
 let executeCommand
     (connection: QueryConnection)
+    (changes: Changes.ChangeSet)
     (triggers: MergedTriggers)
     (globalArgs: LocalArgumentsMap)
     (layout: Layout)
@@ -162,7 +191,7 @@ let executeCommand
     (comments: string option)
     (rawArgs: RawArguments)
     (cancellationToken: CancellationToken)
-    : Task =
+    : Task<CommandEffect> =
     task {
         for (typ, entityRef) in getTriggeredEntities cmdExpr.Command.Expression do
             match triggers.FindEntity entityRef with
@@ -170,12 +199,6 @@ let executeCommand
                 raise
                 <| CommandException(CEOther "Mass modification on entities with triggers is not supported")
             | _ -> ()
-
-        let arguments =
-            try
-                convertQueryArguments globalArgs Map.empty rawArgs cmdExpr.Command.Arguments
-            with :? ArgumentCheckException as e ->
-                raise <| CommandException(CEExecution(UVEArgument e.Details), e)
 
         let query =
             match applyRole with
@@ -197,23 +220,53 @@ let executeCommand
 
                 applyRoleDataExpr layout appliedDb cmdExpr.Command
 
+        let arguments =
+            try
+                convertQueryArguments globalArgs Map.empty rawArgs query.Arguments
+            with :? ArgumentCheckException as e ->
+                raise <| CommandException(CEExecution(UVEArgument e.Details), e)
+
         let prefix = SQL.convertComments comments
 
         try
             do! setPragmas connection cmdExpr.Pragmas cancellationToken
 
-            let! affected =
-                connection.ExecuteNonQuery
-                    (prefix + SQL.toSQLString query.Expression)
-                    (prepareArguments cmdExpr.Command.Arguments arguments)
-                    cancellationToken
+            let parameters = prepareArguments query.Arguments arguments
+
+            let! effect =
+                match captureCommand connection changes layout query.Expression with
+                | Some(expr, capture) ->
+                    connection.ExecuteQuery (prefix + SQL.toSQLString expr) parameters cancellationToken
+                    <| fun _ rows ->
+                        task {
+                            let mutable effect = NoChanges
+
+                            let processRow (row: SQL.Value[]) =
+                                capture.Record (SQL.parseIntValue row.[0] |> int) row
+                                effect <- CapturedChanges
+
+                            do! rows.ForEachAsync(processRow, cancellationToken)
+                            return effect
+                        }
+                | None ->
+                    task {
+                        let! affected =
+                            connection.ExecuteNonQuery
+                                (prefix + SQL.toSQLString query.Expression)
+                                parameters
+                                cancellationToken
+
+                        match query.Expression with
+                        | SQL.DEInsert insert when insert.CTEs.IsNone && affected = 0 -> return NoChanges
+                        | SQL.DEUpdate update when update.CTEs.IsNone && affected = 0 -> return NoChanges
+                        | SQL.DEDelete delete when delete.CTEs.IsNone && affected = 0 -> return NoChanges
+                        | _ -> return UnknownChanges
+                    }
 
             do! unsetPragmas connection cmdExpr.Pragmas cancellationToken
-            ()
+            return effect
         with :? QueryExecutionException as e ->
             return
                 raise
                 <| CommandException(CEExecution <| convertQueryExecutionException layout e)
-
-        ()
     }

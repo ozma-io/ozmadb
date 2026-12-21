@@ -171,13 +171,16 @@ type EntitiesAPI(api: IOzmaDBAPI) =
         | Some maxSize -> ctx.ScheduleBeforeCommit "check_max_size" checkSizeQuota
 
     // Foreign-key actions run inside PostgreSQL and don't pass through DeleteEntry.
-    let markDeleted entityRef =
+    let markCascades entityRef =
         let visited = System.Collections.Generic.HashSet<ResolvedEntityRef>()
+
+        let invalidate entityRef =
+            match ctx.Layout.FindEntity entityRef with
+            | Some entity -> ctx.Changes.Invalidate entity.Root
+            | None -> ()
 
         let rec visit entityRef =
             if visited.Add entityRef then
-                ctx.MarkChanged entityRef
-
                 match ctx.Layout.FindEntity entityRef with
                 | None -> ()
                 | Some entity ->
@@ -186,9 +189,11 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
                     for KeyValue(field, action) in entity.ReferencingFields do
                         match action with
-                        | RDACascade -> visit field.Entity
+                        | RDACascade ->
+                            invalidate field.Entity
+                            visit field.Entity
                         | RDASetNull
-                        | RDASetDefault -> ctx.MarkChanged field.Entity
+                        | RDASetDefault -> invalidate field.Entity
                         | RDANoAction -> ()
 
         visit entityRef
@@ -475,6 +480,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                     let! newIds =
                                         insertEntries
                                             query
+                                            ctx.Changes
                                             rctx.GlobalArguments
                                             ctx.Layout
                                             (getWriteRole rctx.User.Effective.Type)
@@ -545,6 +551,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                         let! newIds =
                                             insertEntries
                                                 query
+                                                ctx.Changes
                                                 rctx.GlobalArguments
                                                 ctx.Layout
                                                 (getWriteRole rctx.User.Effective.Type)
@@ -581,8 +588,6 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                             | Error err -> return Error err
                             | Ok responses ->
                                 if not <| Array.isEmpty responses then
-                                    ctx.MarkChanged req.Entity
-
                                     if entity.TriggersMigration then
                                         ctx.ScheduleMigration()
 
@@ -651,6 +656,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                 let! (id, subEntityRef) =
                                     updateEntry
                                         query
+                                        ctx.Changes
                                         rctx.GlobalArguments
                                         ctx.Layout
                                         (getWriteRole rctx.User.Effective.Type)
@@ -661,7 +667,6 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                         ctx.CancellationToken
 
                                 let resp = { Id = id }: UpdateEntryResponse
-                                ctx.MarkChanged req.Entity
                                 do! logAPIResponse rctx "updateEntry" req resp
 
                                 if entity.TriggersMigration then
@@ -726,6 +731,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                             let! id =
                                 deleteEntry
                                     query
+                                    (Some ctx.Changes)
                                     rctx.GlobalArguments
                                     ctx.Layout
                                     (getWriteRole rctx.User.Effective.Type)
@@ -736,7 +742,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
                             let resp = { Id = id }: DeleteEntryResponse
                             do! logAPIResponse rctx "deleteEntry" req resp
-                            markDeleted req.Entity
+                            markCascades req.Entity
 
                             if entity.TriggersMigration then
                                 ctx.ScheduleMigration()
@@ -830,9 +836,10 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                     let! cmd = ctx.GetAnonymousCommand rctx.IsPrivileged req.Command
                     let comments = commandComments req.Command rctx.User.Effective.Type req.Args
 
-                    do!
+                    let! effect =
                         executeCommand
                             query
+                            ctx.Changes
                             ctx.Triggers
                             rctx.GlobalArguments
                             ctx.Layout
@@ -848,10 +855,14 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
                         let entity = ctx.Layout.FindEntity entityRef |> Option.get
 
-                        if anyChildren (fun ent -> ent.Delete) then
-                            markDeleted entityRef
-                        elif anyChildren (fun ent -> ent.Insert || ent.Update) then
-                            ctx.MarkChanged entityRef
+                        if
+                            effect = UnknownChanges
+                            && anyChildren (fun ent -> ent.Insert || ent.Update || ent.Delete)
+                        then
+                            ctx.Changes.Invalidate entity.Root
+
+                        if effect <> NoChanges && anyChildren (fun ent -> ent.Delete) then
+                            markCascades entityRef
 
                         if
                             entity.TriggersMigration

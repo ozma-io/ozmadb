@@ -57,115 +57,278 @@ let ticket (utils: HttpJobUtils) : HttpHandler =
 
         utils.PerformReadJob issue next ctx
 
-type private Baseline =
-    { Feed: Feed
-      Owner: string
+type private Access =
+    | Root
+    | Role of ResolvedEntityRef option * bool * bool
+
+let private access =
+    function
+    | RTRoot -> Root
+    | RTRole r -> Role(r.Ref, r.CanRead, r.Role.IsSome)
+
+type private Scope =
+    { Saved: string * int option * Access
+      Effective: string * int option * Access
       Language: string
       Theme: string
+      Privileged: bool }
+
+let private scope (api: IOzmaDBAPI) =
+    let user = api.Request.User
+    let identity (u: RequestUser) = u.Name, u.Id, access u.Type
+
+    { Saved = identity user.Saved
+      Effective = identity user.Effective
+      Language = user.Language
+      Theme = user.Theme
+      Privileged = api.Request.IsPrivileged }
+
+type private Baseline =
+    { Feed: Feed
+      Scope: Scope
       Request: UserViewRequest
+      RequestKey: string
       Snapshot: Snapshot
       Hash: string
-      Rows: string[] }
+      Rows: string[]
+      Page: RealtimePage option }
 
-// Store the query and row fingerprints, not the query results or a live connection.
+// Keep keys and fingerprints rather than open transactions or full original rows.
 let private baselines =
     new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable(64L * 1024L * 1024L)))
 
-let private hashes (res: UserViewEntriesResponse) =
-    res.Result.Rows
-    |> Array.map (fun row ->
-        JsonConvert.SerializeObject(row)
-        |> Encoding.UTF8.GetBytes
-        |> SHA256.HashData
-        |> Convert.ToHexString)
+let private fingerprint row =
+    JsonConvert.SerializeObject(row)
+    |> Encoding.UTF8.GetBytes
+    |> SHA256.HashData
+    |> Convert.ToHexString
 
-let private remember (api: IOzmaDBAPI) (req: UserViewRequest) (res: UserViewEntriesResponse) rows =
+let private estimatedSize (state: Baseline) =
+    let rowSize = if state.Page.IsSome then 288L else 176L
+    2048L + int64 state.Rows.Length * rowSize + int64 state.RequestKey.Length * 4L
+
+let private remember (state: Baseline) =
     let cursor = Guid.NewGuid().ToString("N")
-    let user = api.Request.User
-
-    let state =
-        { Feed = api.Request.Context.Realtime
-          Owner = user.Saved.Name
-          Language = user.Language
-          Theme = user.Theme
-          Request = req
-          Snapshot = res.Realtime
-          Hash = res.Info.Hash
-          Rows = rows }
-
-    let size =
-        2048L
-        + int64 rows.Length * 176L
-        + int64 (JsonConvert.SerializeObject(req).Length) * 4L
 
     let opts =
-        MemoryCacheEntryOptions(Size = Nullable size, SlidingExpiration = Nullable(TimeSpan.FromMinutes 20.))
+        MemoryCacheEntryOptions(
+            Size = Nullable(estimatedSize state),
+            SlidingExpiration = Nullable(TimeSpan.FromMinutes 20.)
+        )
 
     baselines.Set(cursor, state, opts) |> ignore
 
     match baselines.TryGetValue cursor with
     | true, _ ->
-        { res.Realtime with
+        { state.Snapshot with
             Cursor = Some cursor }
-    | _ -> res.Realtime
+    | _ -> state.Snapshot
 
 let initialView (api: IOzmaDBAPI) (req: UserViewRequest) =
     task {
-        match! api.UserViews.GetUserView req with
-        | Ok res when
-            not res.Realtime.Topics.IsEmpty
-            && (match Map.tryFind (OzmaQLName "realtime") res.Result.Attributes with
-                | Some(OzmaDB.SQL.AST.VBool false) -> false
-                | _ -> true)
-            ->
-            let snapshot = remember api req res (hashes res)
-            return jobJson { res with Realtime = snapshot }
-        | result -> return jobReply result
+        match! api.UserViews.GetRealtimeView req None with
+        | Ok view ->
+            let res = view.Entries
+
+            if
+                res.Realtime.Topics.IsEmpty
+                || Map.tryFind (OzmaQLName "realtime") res.Result.Attributes = Some(OzmaDB.SQL.AST.VBool false)
+            then
+                return jobJson res
+            else
+                let snapshot =
+                    remember
+                        { Feed = api.Request.Context.Realtime
+                          Scope = scope api
+                          Request = req
+                          RequestKey = JsonConvert.SerializeObject req
+                          Snapshot = res.Realtime
+                          Hash = res.Info.Hash
+                          Rows = Array.map fingerprint res.Result.Rows
+                          Page = view.Page }
+
+                return jobJson { res with Realtime = snapshot }
+        | Error error -> return jobError error
     }
 
-let private diff (oldRows: string[]) (newRows: string[]) (res: UserViewEntriesResponse) =
-    let positions = Collections.Generic.Dictionary<string, int>()
-    oldRows |> Array.iteri (fun i hash -> positions.[hash] <- i)
-    let moves = ResizeArray<int[]>()
+type private Advance = { Next: Baseline; Patch: string }
+
+let private advance (previous: Baseline) currentScope (view: RealtimeView) =
+    let res = view.Entries
+    let values = res.Result.Rows
     let rows = ResizeArray<_>()
+    let add i row = rows.Add {| index = i; row = row |}
+    let old = previous.Rows
 
-    newRows
-    |> Array.iteri (fun i hash ->
-        if i >= oldRows.Length || oldRows.[i] <> hash then
-            match positions.TryGetValue hash with
-            | true, source -> moves.Add [| i; source |]
-            | _ ->
-                rows.Add
-                    {| index = i
-                       row = res.Result.Rows.[i] |})
+    let hashes, moves =
+        match view.Delta, view.Page with
+        | Some delta, Some page ->
+            let next =
+                if values.Length = 0 && delta.Moves.Length = 0 && page.Keys.Length = old.Length then
+                    old
+                else
+                    let result = Array.zeroCreate<string> page.Keys.Length
+                    Array.Copy(old, result, min result.Length old.Length)
 
-    {| length = newRows.Length
-       moves = moves
-       rows = rows
-       attributes = res.Result.Attributes
-       columnAttributes = res.Result.ColumnAttributes
-       argumentAttributes = res.Result.ArgumentAttributes |}
+                    for move in delta.Moves do
+                        result.[move.[0]] <- old.[move.[1]]
+
+                    result
+
+            Array.iter2
+                (fun i row ->
+                    let hash = fingerprint row
+
+                    if next.[i] <> hash then
+                        next.[i] <- hash
+                        add i row)
+                delta.Destinations
+                values
+
+            next, delta.Moves
+        | _ ->
+            let positions = Collections.Generic.Dictionary<string, int>()
+            old |> Array.iteri (fun i hash -> positions.[hash] <- i)
+            let moves = ResizeArray<int[]>()
+            let next = Array.map fingerprint values
+
+            next
+            |> Array.iteri (fun i hash ->
+                if i >= old.Length || old.[i] <> hash then
+                    match positions.TryGetValue hash with
+                    | true, source -> moves.Add [| i; source |]
+                    | _ -> add i values.[i])
+
+            next, moves.ToArray()
+
+    let patch =
+        {| length = hashes.Length
+           moves = moves
+           rows = rows
+           attributes = res.Result.Attributes
+           columnAttributes = res.Result.ColumnAttributes
+           argumentAttributes = res.Result.ArgumentAttributes |}
+
+    { Next =
+        { previous with
+            Scope = currentScope
+            Snapshot = res.Realtime
+            Rows = hashes
+            Page = view.Page }
+      Patch = JsonConvert.SerializeObject patch }
+
+// Identical pages in multiple tabs may share a refresh, never a cursor. Check both
+// the page contents and the revision range: a commit can overlap an initial read.
+[<StructuralEquality; NoComparison>]
+type private RefreshKey =
+    { Feed: Feed
+      Scope: Scope
+      Request: string
+      Hash: string
+      Before: Snapshot
+      After: Snapshot
+      Rows: string[]
+      Keys: OzmaDB.SQL.AST.Value[]
+      Total: int option }
+
+let private recent =
+    new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable(8L * 1024L * 1024L)))
+
+// Two connections can briefly overlap on the same cursor during a reconnect.
+// Move acknowledged sources out of the active budget but let a late reader catch up.
+let private acknowledge (cursor: string) =
+    match baselines.TryGetValue cursor with
+    | true, (:? Baseline as state) ->
+        let opts =
+            MemoryCacheEntryOptions(
+                Size = Nullable(estimatedSize state),
+                AbsoluteExpirationRelativeToNow = Nullable(TimeSpan.FromSeconds 3.)
+            )
+
+        recent.Set(cursor, state, opts) |> ignore
+        baselines.Remove cursor
+    | _ -> ()
+
+let private baseline (cursor: string) =
+    match baselines.TryGetValue cursor with
+    | true, value -> true, value
+    | _ -> recent.TryGetValue cursor
+
+let private inFlight =
+    Collections.Concurrent.ConcurrentDictionary<RefreshKey, Lazy<Task<Advance option>>>()
+
+let private share
+    (key: RefreshKey)
+    (previous: Baseline)
+    (ct: CancellationToken)
+    (compute: unit -> Task<Advance option>)
+    =
+    task {
+        let work =
+            lazy
+                (task {
+                    match recent.TryGetValue key with
+                    | true, (:? Advance as cached) ->
+                        OzmaDB.Metrics.realtimeRefreshed "shared" 0
+                        return Some cached
+                    | _ ->
+                        let! result = compute ()
+
+                        match result with
+                        | Some change when change.Next.Snapshot = key.After ->
+                            let size =
+                                estimatedSize previous
+                                + estimatedSize change.Next
+                                + int64 change.Patch.Length * 2L
+
+                            let opts =
+                                MemoryCacheEntryOptions(
+                                    Size = Nullable size,
+                                    AbsoluteExpirationRelativeToNow = Nullable(TimeSpan.FromSeconds 1.)
+                                )
+
+                            recent.Set(key, change, opts) |> ignore
+                        | _ -> ()
+
+                        return result
+                })
+
+        let actual = inFlight.GetOrAdd(key, work)
+
+        if obj.ReferenceEquals(work, actual) then
+            try
+                return! work.Value
+            finally
+                inFlight.TryRemove key |> ignore
+        else
+            try
+                let! result = actual.Value.WaitAsync(ct)
+                OzmaDB.Metrics.realtimeRefreshed "shared" 0
+                return result
+            with :? OperationCanceledException when not ct.IsCancellationRequested ->
+                return! compute ()
+    }
 
 let private refresh (session: Ticket) (current: Snapshot) (cursor: string) ct =
     task {
         let fallback = JsonConvert.SerializeObject({| fallback = cursor |})
 
-        match baselines.TryGetValue cursor with
+        match baseline cursor with
         | true, (:? Baseline as previous) when
             obj.ReferenceEquals(previous.Feed, session.Feed)
-            && previous.Owner = session.Owner
+            && (let name, _, _ = previous.Scope.Saved in name = session.Owner)
             ->
             let stale =
                 previous.Snapshot.Topics
                 |> Map.exists (fun key rev ->
                     match Map.tryFind key current.Topics with
-                    | Some latest -> latest > rev
+                    | Some latest -> latest < 0L || latest > rev
                     | None -> false)
 
             if previous.Snapshot.Schema <> current.Schema || not stale then
                 return None
             else
-                let mutable response = fallback
+                let mutable response = (fallback, None)
 
                 let read (api: IOzmaDBAPI) =
                     task {
@@ -174,6 +337,7 @@ let private refresh (session: Ticket) (current: Snapshot) (cursor: string) ct =
                             && api.Request.User.Saved.Name = session.Owner
                             && api.Request.Context.SchemaVersion = current.Schema
                         then
+                            let identity = scope api
                             let req = previous.Request
 
                             let flags =
@@ -182,27 +346,62 @@ let private refresh (session: Ticket) (current: Snapshot) (cursor: string) ct =
                                     { f with
                                         DeferRequestLinesNumber = false })
 
-                            match! api.UserViews.GetUserView { req with Flags = flags } with
-                            | Ok res when res.Info.Hash = previous.Hash ->
-                                let rows = hashes res
-                                let patch = diff previous.Rows rows res
-                                let snapshot = remember api req res rows
+                            let page = if identity = previous.Scope then previous.Page else None
+
+                            let compute () =
+                                task {
+                                    let basis = Some(previous.Snapshot, page)
+
+                                    match! api.UserViews.GetRealtimeView { req with Flags = flags } basis with
+                                    | Ok view when view.Entries.Info.Hash = previous.Hash ->
+                                        return Some(advance previous identity view)
+                                    | _ -> return None
+                                }
+
+                            let! change =
+                                match page with
+                                | None -> compute ()
+                                | Some index ->
+                                    let topics = previous.Snapshot.Topics |> Map.keys |> Seq.toArray
+
+                                    let key =
+                                        { Feed = session.Feed
+                                          Scope = identity
+                                          Request = previous.RequestKey
+                                          Hash = previous.Hash
+                                          Before = previous.Snapshot
+                                          After =
+                                            session.Feed.Current(
+                                                topics,
+                                                checkpoint = api.Request.Context.RealtimeCheckpoint
+                                            )
+                                          Rows = previous.Rows
+                                          Keys = index.Keys
+                                          Total = index.Total }
+
+                                    share key previous api.Request.Context.CancellationToken compute
+
+                            match change with
+                            | Some change ->
+                                let snapshot = remember change.Next
 
                                 if snapshot.Cursor.IsSome then
-                                    response <-
+                                    let json =
                                         JsonConvert.SerializeObject(
                                             {| cursor = cursor
                                                realtime = snapshot
-                                               patch = patch |}
+                                               patch = JRaw(change.Patch) |}
                                         )
-                            | _ -> ()
+
+                                    response <- json, snapshot.Cursor
+                            | None -> ()
 
                         return jobJson ()
                     }
 
-                do! session.Read previous.Language previous.Theme read ct
+                do! session.Read previous.Scope.Language previous.Scope.Theme read ct
                 return Some response
-        | _ -> return Some fallback
+        | _ -> return Some(fallback, None)
     }
 
 let private takeTicket (id: string) =
@@ -289,7 +488,7 @@ let private stream (socket: WebSocket) (session: Ticket) (cts: CancellationToken
             task {
                 // One outstanding patch per cursor. The next subscription acknowledges
                 // application and compares its new baseline with the latest revisions.
-                let mutable sent = Set.empty
+                let mutable sent: Map<string, string option> = Map.empty
 
                 try
                     while not ct.IsCancellationRequested do
@@ -314,12 +513,17 @@ let private stream (socket: WebSocket) (session: Ticket) (cts: CancellationToken
                             )
 
                         let active = Set.ofArray cursors
-                        sent <- Set.intersect sent active
+                        // Keep the source for reconnects until the client actually adopts its successor.
+                        for KeyValue(cursor, successor) in sent do
+                            if not (active.Contains cursor) && Option.exists active.Contains successor then
+                                acknowledge cursor
 
-                        for cursor in Set.difference active sent do
+                        sent <- Map.filter (fun cursor _ -> active.Contains cursor) sent
+
+                        for cursor in active |> Seq.filter (fun cursor -> not (sent.ContainsKey cursor)) do
                             match! refresh session snapshot cursor ct with
-                            | Some json ->
-                                sent <- Set.add cursor sent
+                            | Some(json, successor) ->
+                                sent <- Map.add cursor successor sent
                                 do! send json
                             | None -> ()
 
