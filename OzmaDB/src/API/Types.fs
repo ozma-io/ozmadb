@@ -103,8 +103,9 @@ type IContext =
     inherit IAsyncDisposable
 
     abstract member Realtime: Realtime.Feed
+    abstract member RealtimeCheckpoint: Realtime.Checkpoint
     abstract member SchemaVersion: int
-    abstract member MarkChanged: ResolvedEntityRef -> unit
+    abstract member Changes: OzmaDB.Operations.Changes.ChangeSet
     abstract member Transaction: DatabaseTransaction
     abstract member Preload: Preload
     abstract member TransactionId: int
@@ -440,10 +441,31 @@ type UserViewRequest =
       [<DataMember(EmitDefaultValue = false)>]
       Flags: UserViewFlags option }
 
+// The index stays inside the server. Positions refer to the last acknowledged page.
+[<NoEquality; NoComparison>]
+type RealtimePage =
+    { Keys: SQL.Value[]
+      Positions: Collections.Generic.IReadOnlyDictionary<SQL.Value, int>
+      Total: int option }
+
+[<NoEquality; NoComparison>]
+type RealtimeDelta = { Destinations: int[]; Moves: int[][] }
+
+[<NoEquality; NoComparison>]
+type RealtimeView =
+    { Entries: UserViewEntriesResponse
+      Page: RealtimePage option
+      Delta: RealtimeDelta option }
+
 type IUserViewsAPI =
     abstract member GetUserViewInfo: UserViewInfoRequest -> Task<Result<UserViewInfoResponse, UserViewErrorInfo>>
     abstract member GetUserViewExplain: UserViewExplainRequest -> Task<Result<ExplainedViewExpr, UserViewErrorInfo>>
     abstract member GetUserView: UserViewRequest -> Task<Result<UserViewEntriesResponse, UserViewErrorInfo>>
+
+    abstract member GetRealtimeView:
+        UserViewRequest ->
+        (Realtime.Snapshot * RealtimePage option) option ->
+            Task<Result<RealtimeView, UserViewErrorInfo>>
 
 [<SerializeAsObject("error")>]
 type EntityErrorInfo =

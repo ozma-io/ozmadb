@@ -127,6 +127,7 @@ let private cascadeDeleteDeferred
                                     let! _ =
                                         deleteEntry
                                             connection.Connection.Query
+                                            None
                                             Map.empty
                                             layout
                                             None

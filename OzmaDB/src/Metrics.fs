@@ -54,6 +54,24 @@ let private anonymousViewCacheEvents =
         CounterConfiguration(LabelNames = [| "result" |])
     )
 
+let private realtimeRefresh =
+    Metrics.CreateCounter(
+        "ozmadb_realtime_refresh_total",
+        "User view refreshes by execution strategy.",
+        CounterConfiguration(LabelNames = [| "strategy" |])
+    )
+
+let private realtimeRows =
+    Metrics.CreateCounter(
+        "ozmadb_realtime_projected_rows_total",
+        "Rows projected for realtime refreshes, excluding key lookups.",
+        CounterConfiguration(LabelNames = [| "strategy" |])
+    )
+
+let realtimeRefreshed (strategy: string) (count: int) =
+    realtimeRefresh.WithLabels(strategy).Inc()
+    realtimeRows.WithLabels(strategy).Inc(float count)
+
 let private observe (histogram: Histogram) (label: string) (start: int64) =
     histogram
         .WithLabels(label)

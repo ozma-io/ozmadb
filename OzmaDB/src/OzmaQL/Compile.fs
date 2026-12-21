@@ -508,6 +508,8 @@ type CompiledViewExpr =
       SingleRowQuery: CompiledSingleRowExpr
       Query: Query<SQL.SelectExpr>
       UsedDatabase: FlatUsedDatabase
+      // Privileged reads are excluded from permission checks, but still affect subscriptions.
+      RootReads: Set<ResolvedEntityRef>
       Columns: CompiledColumnInfo[]
       Domains: Domains
       MainRootEntity: ResolvedEntityRef option
@@ -3917,6 +3919,8 @@ type private QueryCompiler
 
     member this.ColumnName name = columnName name
 
+    member this.RootReads = asRootEntities
+
     member this.UsedDatabase =
         if Set.isEmpty asRootEntities then
             usedDatabase
@@ -4301,6 +4305,7 @@ let compileViewExpr
         { Expression = perRowExpr
           Arguments = compiler.Arguments }
       UsedDatabase = flattenUsedDatabase layout compiler.UsedDatabase
+      RootReads = compiler.RootReads
       Columns = perRowColumns
       Domains = domains
       FlattenedDomains = flattenedDomains

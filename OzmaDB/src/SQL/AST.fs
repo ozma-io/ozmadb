@@ -1445,20 +1445,24 @@ let mapValueExpr (mapper: ValueExprMapper) : ValueExpr -> ValueExpr =
           Query = mapper.Query }
 
 type ValueExprIter =
-    { Value: Value -> unit
+    { Visit: ValueExpr -> unit
+      Value: Value -> unit
       ColumnReference: ColumnRef -> unit
       Placeholder: int -> unit
       Query: SelectExpr -> unit }
 
 let idValueExprIter =
-    { Value = fun _ -> ()
+    { Visit = ignore
+      Value = fun _ -> ()
       ColumnReference = fun _ -> ()
       Placeholder = fun _ -> ()
       Query = fun _ -> () }
 
 let rec iterValueExpr (mapper: ValueExprIter) : ValueExpr -> unit =
-    let rec traverse =
-        function
+    let rec traverse expr =
+        mapper.Visit expr
+
+        match expr with
         | VEValue value -> mapper.Value value
         | VEColumn c -> mapper.ColumnReference c
         | VEPlaceholder i -> mapper.Placeholder i

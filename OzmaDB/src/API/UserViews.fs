@@ -21,6 +21,7 @@ open OzmaDB.UserViews.DryRun
 open OzmaDB.UserViews.Resolve
 open OzmaDB.API.Types
 
+module SQL = OzmaDB.SQL.AST
 module SQL = OzmaDB.SQL.Query
 
 let private canExplain: RoleType -> bool =
@@ -70,6 +71,11 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
 let private readDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
     seq {
         yield! Map.keys compiled.UsedDatabase
+
+        for entity in compiled.RootReads do
+            match ctx.Layout.FindEntity entity with
+            | Some e -> yield e.Root
+            | None -> ()
 
         match getReadRoleWithRef roleType with
         | None -> ()
@@ -285,7 +291,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                             return Error(UVEExecution e.Details)
             }
 
-    member this.GetUserView(req: UserViewRequest) : Task<Result<UserViewEntriesResponse, UserViewErrorInfo>> =
+    member private this.Execute(req: UserViewRequest, track, previous) : Task<Result<RealtimeView, UserViewErrorInfo>> =
         wrapAPIError rctx "getUserView" req
         <| fun () ->
             task {
@@ -299,6 +305,8 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                         let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                         let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
+
+                        let template = if resolvedChunk.Where.IsNone then Some compiled else None
 
                         // Counting all matching rows requires running the query without a limit, which
                         // roughly doubles the cost. Clients that render the count lazily ask us to skip it.
@@ -334,9 +342,22 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
 
-                        // Capture before execution so a concurrent commit cannot be missed on subscribe.
                         let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
-                        let snapshot = ctx.Realtime.Snapshot(ctx.SchemaVersion, dependencies)
+
+                        let tracked =
+                            track
+                            && Map.tryFind (OzmaQLName "realtime") uv.ConstAttributes.Attributes
+                               <> Some(SQL.VBool false)
+
+                        let account = if tracked then rctx.User.Saved.Id else None
+
+                        let snapshot =
+                            ctx.Realtime.Snapshot(
+                                ctx.SchemaVersion,
+                                dependencies,
+                                ?account = account,
+                                checkpoint = ctx.RealtimeCheckpoint
+                            )
 
                         let getResult info (res: ExecutingViewExpr) =
                             task {
@@ -359,22 +380,45 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                         let comments = userViewComments req.Source rctx.User.Effective.Type arguments chunk
 
-                        let! res =
-                            runViewExpr
-                                ctx.Transaction.Connection.Query
-                                ctx.Layout
-                                compiled
-                                (Some comments)
-                                arguments
-                                ctx.CancellationToken
-                                getResult
+                        let run (view: CompiledViewExpr) values knownCount empty =
+                            if empty && Array.isEmpty view.SingleRowQuery.SingleRowColumns then
+                                let attrs = uv.ConstAttributes
+
+                                let result: ExecutedViewExpr =
+                                    { Attributes = attrs.Attributes
+                                      ColumnAttributes = attrs.ColumnAttributes
+                                      ArgumentAttributes = attrs.ArgumentAttributes
+                                      Rows = [||] }
+
+                                Task.FromResult((result, knownCount))
+                            else
+                                runViewExprWithCount
+                                    ctx.Transaction.Connection.Query
+                                    ctx.Layout
+                                    view
+                                    knownCount
+                                    (Some comments)
+                                    values
+                                    ctx.CancellationToken
+                                    getResult
+
+                        let plan =
+                            if tracked && not snapshot.Topics.IsEmpty then
+                                RealtimePlan.tryPlan ctx template compiled
+                            else
+                                None
+
+                        let! result, page, delta = Incremental.execute ctx plan previous snapshot compiled arguments run
 
                         return
                             Ok
-                                { Info = uv.Info
-                                  Realtime = snapshot
-                                  Result = res
-                                  DeferredRequestLinesNumber = deferRequestLinesNumber }
+                                { Entries =
+                                    { Info = uv.Info
+                                      Realtime = snapshot
+                                      Result = result
+                                      DeferredRequestLinesNumber = deferRequestLinesNumber }
+                                  Page = page
+                                  Delta = delta }
                     with
                     | :? ChunkException as e when e.IsUserException ->
                         logger.LogError(e, "Failed to parse chunk for user view {uv}", req.Source)
@@ -390,7 +434,14 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         return Error <| UVEAccessDenied(fullUserMessage e)
             }
 
+    member this.GetUserView(req: UserViewRequest) =
+        task {
+            let! result = this.Execute(req, false, None)
+            return Result.map (fun (view: RealtimeView) -> view.Entries) result
+        }
+
     interface IUserViewsAPI with
         member this.GetUserViewInfo req = this.GetUserViewInfo req
         member this.GetUserViewExplain req = this.GetUserViewExplain req
         member this.GetUserView req = this.GetUserView req
+        member this.GetRealtimeView req previous = this.Execute(req, true, previous)
