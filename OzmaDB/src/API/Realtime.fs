@@ -28,9 +28,14 @@ type Feed() =
 
     member _.Snapshot(version, entities: seq<ResolvedEntityRef>) =
         lock ids (fun () ->
-            if schema.IsNone then schema <- Some version
+            if schema.IsNone then
+                schema <- Some version
+
             { Schema = version
-              Topics = entities |> Seq.map (fun e -> let id = topic e in id, revisions.[id]) |> Map.ofSeq })
+              Topics =
+                entities
+                |> Seq.map (fun e -> let id = topic e in id, revisions.[id])
+                |> Map.ofSeq })
 
     member _.Current(keys: string[]) =
         lock ids (fun () ->
@@ -47,18 +52,23 @@ type Feed() =
         let notify =
             lock ids (fun () ->
                 let mutable notify = Set.empty
+
                 for entity in entities do
                     match ids.TryGetValue entity with
                     | true, id ->
                         revisions.[id] <- revisions.[id] + 1L
                         notify <- Set.add id notify
                     | _ -> ()
+
                 notify)
-        if not (Set.isEmpty notify) then changed.Trigger(Some notify)
+
+        if not (Set.isEmpty notify) then
+            changed.Trigger(Some notify)
 
     member _.Migrate(version) =
         lock ids (fun () ->
             schema <- Some version
             ids.Clear()
             revisions.Clear())
+
         changed.Trigger(None)

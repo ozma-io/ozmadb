@@ -70,6 +70,7 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
 let private readDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
     seq {
         yield! Map.keys compiled.UsedDatabase
+
         match getReadRoleWithRef roleType with
         | None -> ()
         | Some(_, role) ->
@@ -336,6 +337,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         // Capture before execution so a concurrent commit cannot be missed on subscribe.
                         let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
                         let snapshot = ctx.Realtime.Snapshot(ctx.SchemaVersion, dependencies)
+
                         let getResult info (res: ExecutingViewExpr) =
                             task {
                                 let! rows = res.Rows.ToArrayAsync(ctx.CancellationToken)

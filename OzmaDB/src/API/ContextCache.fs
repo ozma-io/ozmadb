@@ -1766,6 +1766,7 @@ for insert into
                                 Some
                                     { Version = newVersion
                                       Context = newState }
+
                             realtime.Migrate(newVersion)
                         finally
                             ignore <| cachedStateLock.Release()
@@ -1908,7 +1909,10 @@ for insert into
                             else
                                 do! runCommitCallbacks oldState.Context.Layout
                                 let! _ = transaction.Commit(cancellationToken)
-                                if changes.Count > 0 then realtime.Publish changes
+
+                                if changes.Count > 0 then
+                                    realtime.Publish changes
+
                                 return Ok()
                         with
                         | :? ContextException as e ->
@@ -1978,10 +1982,12 @@ for insert into
                     { new IContext with
                         member this.Realtime = realtime
                         member this.SchemaVersion = oldState.Version
+
                         member this.MarkChanged entity =
                             match oldState.Context.Layout.FindEntity entity with
                             | Some e -> changes.Add e.Root |> ignore
                             | None -> ()
+
                         member this.Transaction = transaction
                         member this.TransactionId = transactionId
                         member this.TransactionTime = transactionTime
