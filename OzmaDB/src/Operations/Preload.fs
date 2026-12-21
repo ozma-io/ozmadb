@@ -819,5 +819,10 @@ let initialMigratePreload
 
         assert (Task.awaitSync <| sanityCheck ())
 
-        return (not <| updateResultIsEmpty fullUpdate, layout, newUserMeta)
+        let! restored = restoreMissingUserFunctions conn cancellationToken
+
+        if restored > 0 then
+            logger.LogInformation("Restored {Count} missing registered SQL functions", restored)
+
+        return (restored > 0 || not (updateResultIsEmpty fullUpdate), layout, newUserMeta)
     }
