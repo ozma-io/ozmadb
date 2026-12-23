@@ -1093,6 +1093,7 @@ type private QueryCompiler
     // Only compiler can robustly detect used schemas and arguments, accounting for meta columns.
     let mutable arguments = initialArguments
     let mutable usedDatabase = emptyUsedDatabase
+    let mutable asRootEntities: Set<ResolvedEntityRef> = Set.empty
     let mutable referenceArgumentCache: Map<string, SQL.SelectExpr> = Map.empty
     let requestLinesNumberPlaceholderId = arguments.NextPlaceholderId
 
@@ -3288,7 +3289,10 @@ type private QueryCompiler
                   MainSubEntity = mainSubEntity
                   Attributes = emptyEntityAttributes }
 
-            usedDatabase <- addUsedEntityRef entityRef usedEntitySelect usedDatabase
+            if from.AsRoot then
+                asRootEntities <- Set.add entityRef asRootEntities
+            else
+                usedDatabase <- addUsedEntityRef entityRef usedEntitySelect usedDatabase
 
             let res =
                 { Tables = Map.singleton newAlias.Name fromInfo
@@ -3844,7 +3848,28 @@ type private QueryCompiler
 
     member this.ColumnName name = columnName name
 
-    member this.UsedDatabase = usedDatabase
+    member this.UsedDatabase =
+        if Set.isEmpty asRootEntities then
+            usedDatabase
+        else
+            let filterEntity (schemaName: SchemaName) (entityName: EntityName) =
+                not (
+                    Set.contains
+                        { Schema = schemaName
+                          Name = entityName }
+                        asRootEntities
+                )
+
+            let schemas =
+                usedDatabase.Schemas
+                |> Map.map (fun schemaName usedSchema ->
+                    { Entities =
+                        Map.filter (fun entityName _ -> filterEntity schemaName entityName) usedSchema.Entities }
+                    : UsedSchema)
+                |> Map.filter (fun _ usedSchema -> not (Map.isEmpty usedSchema.Entities))
+
+            { usedDatabase with Schemas = schemas }
+
     member this.Arguments = arguments
     member this.RequestLinesNumberPlaceholderId = requestLinesNumberPlaceholderId
 
