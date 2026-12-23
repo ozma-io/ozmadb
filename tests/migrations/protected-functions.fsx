@@ -18,7 +18,12 @@ let matches expected actual =
     Array.length expected = Array.length actual
     && Array.forall2 (fun x y -> obj.ReferenceEquals(x, y)) expected actual
 
-if not (protectUserFunctions (Set.singleton registered) plan |> matches [| other; unrelated |]) then
+if
+    not (
+        protectUserFunctions (Set.singleton registered) plan
+        |> matches [| other; unrelated |]
+    )
+then
     failwith "Only the registered function should survive migration"
 
 if not (protectUserFunctions Set.empty plan |> matches plan) then

@@ -111,7 +111,8 @@ let private missingUserFunctions (transaction: DatabaseTransaction) (cancellatio
                          and p.prokind = 'f')
                    order by f.priority, s.name, f.name, f.signature"""
 
-            let decode = function
+            let decode =
+                function
                 | [| SQL.VString schema; SQL.VString name; SQL.VString signature; SQL.VString ddl |] ->
                     struct (schema, name, signature, ddl)
                 | _ -> failwith "Invalid function registry row"
