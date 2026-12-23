@@ -278,7 +278,9 @@ type private StaticInstance
                 | None -> known
                 | Some inst -> Seq.append known (Seq.singleton <| getInstance inst)
 
-            Task.result <| Seq.distinctBy (fun inst -> inst.Name) all
+            // Names are optional in the configuration, so they can't identify an instance.
+            Task.result
+            <| Seq.distinctBy (fun (inst: IInstance) -> (inst.Host, inst.Port, inst.Database, inst.Username)) all
 
         member this.SetExtraConnectionOptions(builder: NpgsqlConnectionStringBuilder) =
             builder.CommandTimeout <- 0
@@ -578,14 +580,22 @@ let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
         new OutboxWorker(loggerFactory, instancesCache, instancesSource, policy, settings))
 
 let private setupTimeTriggersWorker (webAppBuilder: WebApplicationBuilder) =
+    let workerSection =
+        webAppBuilder.Configuration
+            .GetSection("OzmaDB")
+            .GetSection("TimeTriggersWorker")
+
     let services = webAppBuilder.Services
+
+    let settings =
+        { MaxRunTime = workerSection.GetValue("MaxRunTime", defaultTimeTriggersWorkerSettings.MaxRunTime) }
 
     ignore
     <| services.AddHostedService(fun sp ->
         let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
         let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
         let instancesSource = sp.GetRequiredService<IInstancesSource>()
-        new TimeTriggersWorker(loggerFactory, instancesCache, instancesSource))
+        new TimeTriggersWorker(loggerFactory, instancesCache, instancesSource, settings))
 
 let private setupInstancesSource (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")

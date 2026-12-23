@@ -126,6 +126,9 @@ type IContext =
     // Expected to be cancelled at the same time or after the primary cancellation token.
     // Its purpose is to allow long migrations without bumping max request time for users.
     abstract member CommitCancellationToken: CancellationToken with get, set
+    // Set when something that a rollback does not undo has happened, for example an HTTP POST from JavaScript.
+    // Such work must not be silently retried from scratch.
+    abstract member HasExternalEffects: bool with get, set
 
     abstract member SetForceAllowBroken: unit -> unit
     abstract member ScheduleMigration: unit -> unit

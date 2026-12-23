@@ -39,42 +39,35 @@ let private triggerRefForEvent (eventEntity: ResolvedEntityRef) (trigger: Merged
       Entity = entityRef
       Name = trigger.Name }
 
-let private queueDeleteByRootAndRow
+let private deleteRowTasks
     (query: QueryConnection)
     (rootEntity: ResolvedEntityRef)
     (rowId: int)
+    (fields: FieldName seq option)
     (cancellationToken: CancellationToken)
     : Task =
     task {
-        let q =
-            sprintf
-                "DELETE FROM %s WHERE root_entity_schema = %s AND root_entity_name = %s AND row_id = %s"
-                queueTableName
-                (SQL.renderSqlString (string rootEntity.Schema))
-                (SQL.renderSqlString (string rootEntity.Name))
-                (SQL.renderSqlInt rowId)
+        let fieldsFilter =
+            match fields with
+            | None -> ""
+            | Some fields ->
+                fields
+                |> Seq.map (string >> SQL.renderSqlString)
+                |> String.concat ", "
+                |> sprintf " AND field_name IN (%s)"
 
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
-        return ()
-    }
+        for tableName in [| queueTableName; firedTableName |] do
+            let q =
+                sprintf
+                    "DELETE FROM %s WHERE root_entity_schema = %s AND root_entity_name = %s AND row_id = %s%s"
+                    tableName
+                    (SQL.renderSqlString (string rootEntity.Schema))
+                    (SQL.renderSqlString (string rootEntity.Name))
+                    (SQL.renderSqlInt rowId)
+                    fieldsFilter
 
-let private firedDeleteByRootAndRow
-    (query: QueryConnection)
-    (rootEntity: ResolvedEntityRef)
-    (rowId: int)
-    (cancellationToken: CancellationToken)
-    : Task =
-    task {
-        let q =
-            sprintf
-                "DELETE FROM %s WHERE root_entity_schema = %s AND root_entity_name = %s AND row_id = %s"
-                firedTableName
-                (SQL.renderSqlString (string rootEntity.Schema))
-                (SQL.renderSqlString (string rootEntity.Name))
-                (SQL.renderSqlInt rowId)
-
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
-        return ()
+            let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+            ()
     }
 
 let private enqueueSingleField
@@ -215,23 +208,19 @@ ON CONFLICT (
             return ()
         }
 
-let scheduleRowTimeTriggers
+let private scheduleFields
     (query: QueryConnection)
     (layout: Layout)
-    (triggers: MergedTriggers)
     (eventEntity: ResolvedEntityRef)
     (rowId: int)
+    (byField: Map<FieldName, MergedTrigger[]>)
     (cancellationToken: CancellationToken)
     : Task =
     task {
         match layout.FindEntity eventEntity with
-        | None -> return ()
-        | Some entity ->
-            let rootEntity = entity.Root
-            let byField = findMergedTriggersTime eventEntity triggers
-
-            do! queueDeleteByRootAndRow query rootEntity rowId cancellationToken
-            do! firedDeleteByRootAndRow query rootEntity rowId cancellationToken
+        | Some entity when not <| Map.isEmpty byField ->
+            // Other fields of the row must keep their fired markers, or their triggers run again.
+            do! deleteRowTasks query entity.Root rowId (Some(Map.keys byField)) cancellationToken
 
             for KeyValue(fieldName, mergedTriggers) in byField do
                 let columnName = (Map.find fieldName entity.ColumnFields).ColumnName
@@ -240,13 +229,25 @@ let scheduleRowTimeTriggers
                     enqueueSingleField
                         query
                         eventEntity
-                        rootEntity
+                        entity.Root
                         rowId
                         fieldName
                         columnName
                         mergedTriggers
                         cancellationToken
+        | _ -> ()
     }
+
+let scheduleRowTimeTriggers
+    (query: QueryConnection)
+    (layout: Layout)
+    (triggers: MergedTriggers)
+    (eventEntity: ResolvedEntityRef)
+    (rowId: int)
+    (cancellationToken: CancellationToken)
+    : Task =
+    let byField = findMergedTriggersTime eventEntity triggers
+    scheduleFields query layout eventEntity rowId byField cancellationToken
 
 let scheduleUpdatedRowTimeTriggers
     (query: QueryConnection)
@@ -257,31 +258,40 @@ let scheduleUpdatedRowTimeTriggers
     (updatedFields: Set<FieldName>)
     (cancellationToken: CancellationToken)
     : Task =
-    task {
-        let byField = findMergedTriggersTime eventEntity triggers
+    let byField =
+        findMergedTriggersTime eventEntity triggers
+        |> Map.filter (fun fieldName _ -> Set.contains fieldName updatedFields)
 
-        let shouldReschedule =
-            byField
-            |> Map.keys
-            |> Seq.exists (fun field -> Set.contains field updatedFields)
+    scheduleFields query layout eventEntity rowId byField cancellationToken
 
-        if shouldReschedule then
-            do! scheduleRowTimeTriggers query layout triggers eventEntity rowId cancellationToken
-    }
+// The deleted row may belong to any entity of the hierarchy.
+let private hierarchyHasTimeTriggers (layout: Layout) (triggers: MergedTriggers) (rootEntity: ResolvedEntityRef) =
+    triggers.Schemas
+    |> Map.exists (fun schemaName schema ->
+        schema.Entities
+        |> Map.exists (fun entityName entityTriggers ->
+            not (Map.isEmpty entityTriggers.OnTimeFields)
+            && (match
+                    layout.FindEntity
+                        { Schema = schemaName
+                          Name = entityName }
+                with
+                | Some entity -> entity.Root = rootEntity
+                | None -> false)))
 
 let removeRowTimeTriggers
     (query: QueryConnection)
     (layout: Layout)
+    (triggers: MergedTriggers)
     (eventEntity: ResolvedEntityRef)
     (rowId: int)
     (cancellationToken: CancellationToken)
     : Task =
     task {
         match layout.FindEntity eventEntity with
-        | None -> return ()
-        | Some entity ->
-            do! queueDeleteByRootAndRow query entity.Root rowId cancellationToken
-            do! firedDeleteByRootAndRow query entity.Root rowId cancellationToken
+        | Some entity when hierarchyHasTimeTriggers layout triggers entity.Root ->
+            do! deleteRowTasks query entity.Root rowId None cancellationToken
+        | _ -> ()
     }
 
 let private parseClaimedTask (row: (SQL.SQLName * SQL.SimpleValueType * SQL.Value)[]) : ClaimedTimeTriggerTask =
@@ -333,6 +343,7 @@ let private parseClaimedTask (row: (SQL.SQLName * SQL.SimpleValueType * SQL.Valu
 
 let tryClaimDueTimeTrigger
     (query: QueryConnection)
+    (leaseSeconds: int)
     (cancellationToken: CancellationToken)
     : Task<ClaimedTimeTriggerTask option> =
     task {
@@ -349,7 +360,7 @@ WITH claimed AS (
   FOR UPDATE SKIP LOCKED
 )
 UPDATE %s AS q
-SET locked_until = transaction_timestamp() + INTERVAL '30 seconds',
+SET locked_until = transaction_timestamp() + make_interval(secs => %s),
     attempts = q.attempts + 1
 FROM claimed
 WHERE q.id = claimed.id
@@ -372,6 +383,7 @@ RETURNING
 """
                 queueTableName
                 queueTableName
+                (SQL.renderSqlInt leaseSeconds)
 
         match! query.ExecuteRowValuesQuery q Map.empty cancellationToken with
         | None -> return None

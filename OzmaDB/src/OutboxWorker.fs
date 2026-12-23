@@ -1,11 +1,11 @@
 module OzmaDB.OutboxWorker
 
 open System
+open System.Data
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
-open Npgsql
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
@@ -15,6 +15,9 @@ open OzmaDB.API.Request
 open OzmaDB.API.API
 open OzmaDB.API.InstancesCache
 open OzmaDB.HTTP.Utils
+open OzmaDB.InstanceWorker
+open OzmaDB.Connection
+open OzmaDB.SQL.Query
 open OzmaDB.Outbox.HTTP
 open OzmaDB.Outbox.Queue
 
@@ -45,33 +48,69 @@ type OutboxWorker
     let maxBatchPerConnection = max 1 settings.MaxBatchPerConnection
     let httpPolicy = normalizePolicy httpPolicy
 
-    let instanceConnectionString (instance: IInstance) =
-        let builder = NpgsqlConnectionStringBuilder()
-        builder.Host <- instance.Host
-        builder.Port <- instance.Port
-        builder.Database <- instance.Database
-        builder.Username <- instance.Username
-        builder.Password <- instance.Password
-        builder.Enlist <- false
-        instancesSource.SetExtraConnectionOptions(builder)
-        builder.ConnectionString
+    let leaseSeconds = max 1 httpPolicy.MaxTimeoutMs / 1000 + 60
+    let maxPersistAttempts = 5
 
-    let discoverConnectionStrings (cancellationToken: CancellationToken) : Task<Set<string>> =
+    // Queue bookkeeping runs in short transactions of its own, so that no transaction stays open
+    // during the HTTP call and an unrelated conflict can't roll a finished delivery back.
+    let withQueueTransaction
+        (connectionString: string)
+        (cancellationToken: CancellationToken)
+        (f: QueryConnection -> Task<'a>)
+        =
+        openAndCheckTransaction loggerFactory connectionString IsolationLevel.ReadCommitted cancellationToken
+        <| fun trans ->
+            task {
+                try
+                    let! ret = f trans.Connection.Query
+                    let! _ = trans.Commit(cancellationToken)
+                    return ret
+                finally
+                    (trans.Connection :> IDisposable).Dispose()
+            }
+
+    // The request is already sent, so losing its outcome means sending it again: retry, and don't stop on shutdown.
+    let persistOutcome
+        (connectionString: string)
+        (messageId: int)
+        (f: QueryConnection -> CancellationToken -> Task)
+        : Task<bool> =
         task {
-            let fromCache = instancesCache.KnownConnectionStrings |> Set.ofSeq
-            let! sourceInstances = instancesSource.GetAllInstances(cancellationToken)
-            let instances = sourceInstances |> Seq.toArray
+            let mutable attempt = 1
+            let mutable result = None
 
-            let mutable discovered = fromCache
+            while Option.isNone result do
+                try
+                    use cts = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
 
-            try
-                for instance in instances do
-                    discovered <- Set.add (instanceConnectionString instance) discovered
-            finally
-                for instance in instances do
-                    instance.Dispose()
+                    do!
+                        withQueueTransaction connectionString cts.Token (fun query ->
+                            task {
+                                do! f query cts.Token
+                                return ()
+                            })
 
-            return discovered
+                    result <- Some true
+                with e ->
+                    if attempt >= maxPersistAttempts then
+                        logger.LogCritical(
+                            e,
+                            "Failed to save the delivery outcome of outbox message {id}, it will be sent again",
+                            messageId
+                        )
+
+                        result <- Some false
+                    else
+                        logger.LogWarning(
+                            e,
+                            "Failed to save the delivery outcome of outbox message {id}, retrying",
+                            messageId
+                        )
+
+                        do! Task.Delay(200 * attempt)
+                        attempt <- attempt + 1
+
+            return Option.get result
         }
 
     // Notifies the action named in `onResponse` about the delivery outcome.
@@ -194,20 +233,12 @@ type OutboxWorker
             while shouldContinue
                   && processed < maxBatchPerConnection
                   && not cancellationToken.IsCancellationRequested do
-                let! cache = instancesCache.GetContextCache(connectionString)
-                use! ctx = cache.GetCache(cancellationToken)
-
-                let! maybeClaimed = tryClaimDueOutboxMessage ctx.Transaction.Connection.Query cancellationToken
+                let! maybeClaimed =
+                    withQueueTransaction connectionString cancellationToken (fun query ->
+                        tryClaimDueOutboxMessage query leaseSeconds cancellationToken)
 
                 match maybeClaimed with
-                | None ->
-                    let! commitResult = ctx.Commit()
-
-                    match commitResult with
-                    | Ok() -> shouldContinue <- false
-                    | Error err ->
-                        logger.LogError("Failed to commit empty outbox transaction: {error}", err.LogMessage)
-                        shouldContinue <- false
+                | None -> shouldContinue <- false
                 | Some claimed ->
                     let request =
                         { Method = claimed.Method
@@ -227,66 +258,54 @@ type OutboxWorker
                                 return Error(fullUserMessage e)
                         }
 
-                    // What to hand over to the callback once the delivery transaction commits.
-                    let mutable callbackOutcome: (int option * string * string option) option = None
+                    let failed (status: int option) (body: string) (error: string) =
+                        logger.LogWarning("Outbox delivery failed for message {id}: {error}", claimed.Id, error)
 
-                    match sendResult with
-                    | Ok response when response.Status >= 200 && response.Status < 300 ->
-                        do!
-                            completeClaimedOutboxMessage
-                                ctx.Transaction.Connection.Query
-                                claimed.Id
-                                response.Status
-                                response.Body
-                                cancellationToken
-
-                        callbackOutcome <- Some(Some response.Status, response.Body, None)
-                    | Ok response ->
-                        let bodyPreview =
-                            if String.IsNullOrEmpty(response.Body) then ""
-                            elif response.Body.Length <= 600 then response.Body
-                            else response.Body.Substring(0, 600)
-
-                        let error = sprintf "HTTP %d from %s: %s" response.Status response.Url bodyPreview
-
-                        do!
-                            failClaimedOutboxMessage
-                                ctx.Transaction.Connection.Query
-                                claimed
-                                (Some response.Status)
-                                error
-                                cancellationToken
-
-                        logger.LogWarning(
-                            "Outbox delivery failed (HTTP status) for message {id}: {status}",
-                            claimed.Id,
-                            response.Status
-                        )
+                        let persist query cancellationToken =
+                            failClaimedOutboxMessage query claimed status error cancellationToken
 
                         // Only report a failure the caller can act on: while retries remain,
                         // the request is still on its way and nothing is decided yet.
-                        if claimed.Attempts > claimed.MaxRetries then
-                            callbackOutcome <- Some(Some response.Status, response.Body, Some error)
-                    | Error err ->
-                        do! failClaimedOutboxMessage ctx.Transaction.Connection.Query claimed None err cancellationToken
+                        let outcome =
+                            if claimed.Attempts > claimed.MaxRetries then
+                                Some(status, body, Some error)
+                            else
+                                None
 
-                        logger.LogWarning("Outbox delivery error for message {id}: {error}", claimed.Id, err)
+                        (persist, outcome)
 
-                        if claimed.Attempts > claimed.MaxRetries then
-                            callbackOutcome <- Some(None, "", Some err)
+                    let (persist, callbackOutcome) =
+                        match sendResult with
+                        | Ok response when response.Status >= 200 && response.Status < 300 ->
+                            let persist query cancellationToken =
+                                completeClaimedOutboxMessage
+                                    query
+                                    claimed.Id
+                                    response.Status
+                                    response.Body
+                                    cancellationToken
 
-                    let! commitResult = ctx.Commit()
+                            (persist, Some(Some response.Status, response.Body, None))
+                        | Ok response ->
+                            let bodyPreview =
+                                if String.IsNullOrEmpty(response.Body) then ""
+                                elif response.Body.Length <= 600 then response.Body
+                                else response.Body.Substring(0, 600)
 
-                    match commitResult with
-                    | Ok() ->
+                            sprintf "HTTP %d from %s: %s" response.Status response.Url bodyPreview
+                            |> failed (Some response.Status) response.Body
+                        | Error err -> failed None "" err
+
+                    let! persisted = persistOutcome connectionString claimed.Id persist
+
+                    if persisted then
                         processed <- processed + 1
 
                         match callbackOutcome with
                         | Some(status, body, deliveryError) ->
                             do! runDeliveryCallback connectionString claimed status body deliveryError cancellationToken
                         | None -> ()
-                    | Error err ->
-                        logger.LogError("Failed to commit outbox transaction: {error}", err.LogMessage)
+                    else
                         shouldContinue <- false
 
             return processed
@@ -297,20 +316,5 @@ type OutboxWorker
             if not httpPolicy.Enabled then
                 logger.LogWarning("Outbox worker is started while outbound HTTP is disabled")
 
-            while not cancellationToken.IsCancellationRequested do
-                try
-                    let mutable totalProcessed = 0
-                    let! connectionStrings = discoverConnectionStrings cancellationToken
-
-                    for connectionString in connectionStrings do
-                        let! processed = processOneConnection connectionString cancellationToken
-                        totalProcessed <- totalProcessed + processed
-
-                    if totalProcessed = 0 then
-                        do! Task.Delay(pollDelay, cancellationToken)
-                with
-                | :? OperationCanceledException -> ()
-                | e ->
-                    logger.LogError(e, "Unhandled exception in outbox worker")
-                    do! Task.Delay(pollDelay, cancellationToken)
+            do! runInstanceWorker logger instancesCache instancesSource pollDelay processOneConnection cancellationToken
         }

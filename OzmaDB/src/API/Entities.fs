@@ -756,7 +756,15 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                             match! Seq.foldResultTask (applyDeleteTriggerAfter req.Entity) () afterTriggers with
                             | Error e -> return Error e
                             | Ok() ->
-                                do! removeRowTimeTriggers query ctx.Layout req.Entity id ctx.CancellationToken
+                                do!
+                                    removeRowTimeTriggers
+                                        query
+                                        ctx.Layout
+                                        ctx.Triggers
+                                        req.Entity
+                                        id
+                                        ctx.CancellationToken
+
                                 return Ok()
                     with
                     | :? ArgumentCheckException as e when e.IsUserException ->

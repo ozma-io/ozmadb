@@ -6,7 +6,6 @@ open System.Threading
 open System.Threading.Tasks
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
-open Npgsql
 
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaUtils
@@ -20,44 +19,34 @@ open OzmaDB.API.InstancesCache
 open OzmaDB.Actions.Schedule
 open OzmaDB.Triggers.Time
 open OzmaDB.HTTP.Utils
+open OzmaDB.InstanceWorker
+
+[<NoComparison; NoEquality>]
+type TimeTriggersWorkerSettings =
+    { // A trigger or a scheduled action is cancelled after this time.
+      MaxRunTime: TimeSpan }
+
+let defaultTimeTriggersWorkerSettings = { MaxRunTime = TimeSpan.FromMinutes(10.0) }
 
 type TimeTriggersWorker
-    (loggerFactory: ILoggerFactory, instancesCache: InstancesCacheStore, instancesSource: IInstancesSource) =
+    (
+        loggerFactory: ILoggerFactory,
+        instancesCache: InstancesCacheStore,
+        instancesSource: IInstancesSource,
+        settings: TimeTriggersWorkerSettings
+    ) =
     inherit BackgroundService()
 
     let logger = loggerFactory.CreateLogger<TimeTriggersWorker>()
     let pollDelay = TimeSpan.FromSeconds(1.0)
     let maxBatchPerConnection = 64
 
-    let instanceConnectionString (instance: IInstance) =
-        let builder = NpgsqlConnectionStringBuilder()
-        builder.Host <- instance.Host
-        builder.Port <- instance.Port
-        builder.Database <- instance.Database
-        builder.Username <- instance.Username
-        builder.Password <- instance.Password
-        builder.Enlist <- false
-        instancesSource.SetExtraConnectionOptions(builder)
-        builder.ConnectionString
+    // The lease has to outlive the job, otherwise another replica runs it in parallel. It can't be
+    // renewed instead: updating the row conflicts with the job's own transaction completing it.
+    let leaseSeconds = int (ceil settings.MaxRunTime.TotalSeconds) + 60
 
-    let discoverConnectionStrings (cancellationToken: CancellationToken) : Task<Set<string>> =
-        task {
-            let fromCache = instancesCache.KnownConnectionStrings |> Set.ofSeq
-            let! sourceInstances = instancesSource.GetAllInstances(cancellationToken)
-            let instances = sourceInstances |> Seq.toArray
-
-            let mutable discovered = fromCache
-
-            try
-                for instance in instances do
-                    discovered <- Set.add (instanceConnectionString instance) discovered
-            finally
-                for instance in instances do
-                    instance.Dispose()
-
-            return discovered
-        }
-
+    // Failures are saved even during shutdown, so that the job does not wait for its lease to expire.
+    let persistTimeout = TimeSpan.FromSeconds(10.0)
     let maxSerializableRetries = 5
     let baseRetryDelayMs = 100
     let maxRetryDelayMs = 2000
@@ -75,12 +64,13 @@ type TimeTriggersWorker
         <| fun trans ->
             task {
                 try
-                    let! maybeClaimedTimeTask = tryClaimDueTimeTrigger trans.Connection.Query cancellationToken
+                    let! maybeClaimedTimeTask =
+                        tryClaimDueTimeTrigger trans.Connection.Query leaseSeconds cancellationToken
 
                     let! maybeClaimedActionSchedule =
                         match maybeClaimedTimeTask with
                         | Some _ -> Task.result None
-                        | None -> tryClaimDueActionSchedule trans.Connection.Query cancellationToken
+                        | None -> tryClaimDueActionSchedule trans.Connection.Query leaseSeconds cancellationToken
 
                     let! _ = trans.Commit(cancellationToken)
                     return (maybeClaimedTimeTask, maybeClaimedActionSchedule)
@@ -141,6 +131,9 @@ type TimeTriggersWorker
         (cancellationToken: CancellationToken)
         : Task<Result<unit, string>> =
         task {
+            use jobCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            jobCts.CancelAfter(settings.MaxRunTime)
+            let jobToken = jobCts.Token
             let mutable attempt = 0
             let mutable result: Result<unit, string> option = None
 
@@ -148,6 +141,8 @@ type TimeTriggersWorker
                 try
                     let! cache = instancesCache.GetContextCache(connectionString)
                     use! ctx = cache.GetCache(cancellationToken)
+                    ctx.CancellationToken <- jobToken
+                    ctx.CommitCancellationToken <- jobToken
 
                     let reqParams =
                         { Context = ctx
@@ -169,7 +164,7 @@ type TimeTriggersWorker
                             claimedTask.Id
                         )
 
-                        do! completeClaimedTimeTrigger ctx.Transaction.Connection.Query claimedTask.Id cancellationToken
+                        do! completeClaimedTimeTrigger ctx.Transaction.Connection.Query claimedTask.Id jobToken
 
                         let! commitResult = ctx.Commit()
 
@@ -195,23 +190,20 @@ type TimeTriggersWorker
                                                         claimedTask.DueAt
                                                         claimedTask.OffsetValue
                                                         claimedTask.OffsetUnit
-                                                        cancellationToken
+                                                        jobToken
 
                                                 return ()
                                             }
 
                                     return Ok()
-                                with e ->
-                                    return Error(fullUserMessage e)
+                                with
+                                | IsConcurrentUpdateException e -> return raise e
+                                | e -> return Error(fullUserMessage e)
                             }
 
                         match runResult with
                         | Ok() ->
-                            do!
-                                completeClaimedTimeTrigger
-                                    ctx.Transaction.Connection.Query
-                                    claimedTask.Id
-                                    cancellationToken
+                            do! completeClaimedTimeTrigger ctx.Transaction.Connection.Query claimedTask.Id jobToken
 
                             let! commitResult = ctx.Commit()
 
@@ -230,7 +222,8 @@ type TimeTriggersWorker
                             )
 
                             result <- Some(Error err)
-                with :? ConcurrentUpdateException as e ->
+                with
+                | :? ConcurrentUpdateException as e ->
                     if attempt >= maxSerializableRetries then
                         logger.LogError(
                             e,
@@ -255,8 +248,10 @@ type TimeTriggersWorker
                             delay
                         )
 
-                        do! Task.Delay(delay, cancellationToken)
+                        do! Task.Delay(delay, jobToken)
                         attempt <- attempt + 1
+                // Report any other failure too, or the job stays locked until its lease expires.
+                | e -> result <- Some(Error(fullUserMessage e))
 
             return Option.get result
         }
@@ -267,6 +262,9 @@ type TimeTriggersWorker
         (cancellationToken: CancellationToken)
         : Task<Result<unit, string>> =
         task {
+            use jobCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            jobCts.CancelAfter(settings.MaxRunTime)
+            let jobToken = jobCts.Token
             let mutable attempt = 0
             let mutable result: Result<unit, string> option = None
 
@@ -274,6 +272,8 @@ type TimeTriggersWorker
                 try
                     let! cache = instancesCache.GetContextCache(connectionString)
                     use! ctx = cache.GetCache(cancellationToken)
+                    ctx.CancellationToken <- jobToken
+                    ctx.CommitCancellationToken <- jobToken
 
                     let reqParams =
                         { Context = ctx
@@ -300,7 +300,7 @@ type TimeTriggersWorker
                                 ctx.Transaction.Connection.Query
                                 claimedSchedule.Id
                                 claimedSchedule.DueAt
-                                cancellationToken
+                                jobToken
 
                         let! commitResult = ctx.Commit()
 
@@ -325,13 +325,14 @@ type TimeTriggersWorker
                                             rctx.RunWithSource(ESAction claimedSchedule.Action)
                                             <| fun () ->
                                                 task {
-                                                    let! _ = action.Run(claimedSchedule.Args, cancellationToken)
+                                                    let! _ = action.Run(claimedSchedule.Args, jobToken)
                                                     return ()
                                                 }
 
                                         return Ok()
-                                with e ->
-                                    return Error(fullUserMessage e)
+                                with
+                                | IsConcurrentUpdateException e -> return raise e
+                                | e -> return Error(fullUserMessage e)
                             }
 
                         match runResult with
@@ -341,7 +342,7 @@ type TimeTriggersWorker
                                     ctx.Transaction.Connection.Query
                                     claimedSchedule.Id
                                     claimedSchedule.DueAt
-                                    cancellationToken
+                                    jobToken
 
                             let! commitResult = ctx.Commit()
 
@@ -360,7 +361,8 @@ type TimeTriggersWorker
                             )
 
                             result <- Some(Error err)
-                with :? ConcurrentUpdateException as e ->
+                with
+                | :? ConcurrentUpdateException as e ->
                     if attempt >= maxSerializableRetries then
                         logger.LogError(
                             e,
@@ -385,8 +387,10 @@ type TimeTriggersWorker
                             delay
                         )
 
-                        do! Task.Delay(delay, cancellationToken)
+                        do! Task.Delay(delay, jobToken)
                         attempt <- attempt + 1
+                // Report any other failure too, or the job stays locked until its lease expires.
+                | e -> result <- Some(Error(fullUserMessage e))
 
             return Option.get result
         }
@@ -410,13 +414,15 @@ type TimeTriggersWorker
                     | Ok() -> processed <- processed + 1
                     | Error err ->
                         try
+                            use persistCts = new CancellationTokenSource(persistTimeout)
+
                             do!
                                 persistTimeTriggerFailure
                                     connectionString
                                     claimedTask.Id
                                     claimedTask.Attempts
                                     err
-                                    cancellationToken
+                                    persistCts.Token
 
                             processed <- processed + 1
                         with e ->
@@ -435,13 +441,15 @@ type TimeTriggersWorker
                     | Ok() -> processed <- processed + 1
                     | Error err ->
                         try
+                            use persistCts = new CancellationTokenSource(persistTimeout)
+
                             do!
                                 persistActionScheduleFailure
                                     connectionString
                                     claimedSchedule.Id
                                     claimedSchedule.Attempts
                                     err
-                                    cancellationToken
+                                    persistCts.Token
 
                             processed <- processed + 1
                         with e ->
@@ -459,21 +467,5 @@ type TimeTriggersWorker
 
     override this.ExecuteAsync(cancellationToken: CancellationToken) : Task =
         task {
-            while not cancellationToken.IsCancellationRequested do
-                try
-                    let mutable totalProcessed = 0
-
-                    let! connectionStrings = discoverConnectionStrings cancellationToken
-
-                    for connectionString in connectionStrings do
-                        let! processed = processOneConnection connectionString cancellationToken
-                        totalProcessed <- totalProcessed + processed
-
-                    if totalProcessed = 0 then
-                        do! Task.Delay(pollDelay, cancellationToken)
-                with
-                | :? OperationCanceledException -> ()
-                | e ->
-                    logger.LogError(e, "Unhandled exception in time trigger worker")
-                    do! Task.Delay(pollDelay, cancellationToken)
+            do! runInstanceWorker logger instancesCache instancesSource pollDelay processOneConnection cancellationToken
         }

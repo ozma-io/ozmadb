@@ -139,6 +139,9 @@ type private APIHandle(api: IOzmaDBAPI) =
     // are pooled and reused, so anything kept on the engine leaks into whatever
     // request picks the runtime up next.
     member val FinishInfo: ActionFinishInfo option = None with get, set
+    member val EventsMuted = false with get, set
+    member val MutedEventsDepth = 0 with get, set
+    member this.IsMuted = this.EventsMuted || this.MutedEventsDepth > 0
 
 let private preludeSource =
     """
@@ -155,7 +158,6 @@ let private preludeSource =
     const objectAssign = Object.assign;
     const objectFreeze = Object.freeze;
     const arrayMap = Array.prototype.map;
-    let mutedEventsDepth = 0;
 
     const findInnerByKey = (object, key) => {
         for (const value of objectValues(object)) {
@@ -368,25 +370,23 @@ let private preludeSource =
         };
 
         muteEvents(muted = true) {
-            mutedEventsDepth = muted ? 1 : 0;
+            apiProxy.SetEventsMuted(Boolean(muted));
         };
 
         async withMutedEvents(func) {
-            mutedEventsDepth += 1;
+            apiProxy.ChangeMutedEventsDepth(1);
             try {
                 return await func();
             } finally {
-                mutedEventsDepth = Math.max(0, mutedEventsDepth - 1);
+                apiProxy.ChangeMutedEventsDepth(-1);
             }
         };
 
         writeEvent(details) {
-            if (mutedEventsDepth > 0) return undefined;
             return apiProxy.WriteEvent({ details });
         };
 
         writeEventSync(details) {
-            if (mutedEventsDepth > 0) return undefined;
             return apiProxy.WriteEventSync({ details });
         };
 
@@ -517,6 +517,14 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
                 { Status = status
                   UserData = userData
                   Message = message }
+
+    [<ScriptUsage(ScriptAccess.Full)>]
+    member this.SetEventsMuted(muted: bool) = this.GetHandle().EventsMuted <- muted
+
+    [<ScriptUsage(ScriptAccess.Full)>]
+    member this.ChangeMutedEventsDepth(change: int) =
+        let handle = this.GetHandle()
+        handle.MutedEventsDepth <- handle.MutedEventsDepth + change
 
     member inline private this.ThrowErrorWithInner (e: #IErrorDetails) (innerException: exn) : 'b =
         let body = this.Json.Serialize(e)
@@ -742,7 +750,7 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
         <| fun () ->
             let req = this.Deserialize arg: WriteEventRequest
 
-            if not <| shouldWriteEvent () then
+            if this.GetHandle().IsMuted || not (shouldWriteEvent ()) then
                 Undefined.Value
             else
                 let handle = this.GetHandle()
@@ -765,7 +773,7 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
     member this.WriteEventSync(arg: obj) =
         let req = this.Deserialize arg: WriteEventRequest
 
-        if shouldWriteEvent () then
+        if not (this.GetHandle().IsMuted) && shouldWriteEvent () then
             this.RunVoidApiCall
             <| fun handle ->
                 let payload = buildWriteEventPayload req.Details
@@ -818,8 +826,15 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
                       Retries = Some retries
                       RetryBaseDelayMs = Some retryBaseDelayMs }
 
-                let cancellationToken = this.GetHandle().API.Request.Context.CancellationToken
-                let! response = dispatchHttp httpPolicy request cancellationToken
+                let context = this.GetHandle().API.Request.Context
+
+                match method with
+                | "GET"
+                | "HEAD"
+                | "OPTIONS" -> ()
+                | _ -> context.HasExternalEffects <- true
+
+                let! response = dispatchHttp httpPolicy request context.CancellationToken
 
                 let parsed =
                     { Status = response.Status
@@ -940,6 +955,9 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
                 previous.API
 
         let handle = APIHandle(api)
+
+        if not <| isRefNull previous then
+            handle.EventsMuted <- previous.IsMuted
 
         task {
             apiHandle.Value <- handle

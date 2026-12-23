@@ -69,6 +69,7 @@ let private parseClaimedActionSchedule
 
 let tryClaimDueActionSchedule
     (query: QueryConnection)
+    (leaseSeconds: int)
     (cancellationToken: CancellationToken)
     : Task<ClaimedActionSchedule option> =
     task {
@@ -103,7 +104,7 @@ claimed AS (
   FOR UPDATE OF s SKIP LOCKED
 )
 UPDATE %s AS s
-SET locked_until = transaction_timestamp() + INTERVAL '30 seconds',
+SET locked_until = transaction_timestamp() + make_interval(secs => %s),
     attempts = s.attempts + 1
 FROM claimed AS c
 JOIN public.schemas AS sch ON sch.id = c.schema_id
@@ -120,6 +121,7 @@ RETURNING
                 schedulesTableName
                 schedulesTableName
                 schedulesTableName
+                (SQL.renderSqlInt leaseSeconds)
 
         match! query.ExecuteRowValuesQuery q Map.empty cancellationToken with
         | None -> return None

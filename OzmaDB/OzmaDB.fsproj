@@ -189,6 +189,7 @@
     <Compile Include="src/HTTP/Permissions.fs" />
     <Compile Include="src/HTTP/Domains.fs" />
     <Compile Include="src/HTTP/Introspection.fs" />
+    <Compile Include="src/InstanceWorker.fs" />
     <Compile Include="src/TimeTriggersWorker.fs" />
     <Compile Include="src/OutboxWorker.fs" />
 
