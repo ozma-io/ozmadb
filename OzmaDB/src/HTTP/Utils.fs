@@ -744,10 +744,14 @@ type HttpJobUtils
             let maxDelayMs = 2000
             let mutable attempt = 0
             let mutable result: HttpJobResponse option = None
+            let mutable lastCtx: IContext option = None
 
             while Option.isNone result do
                 try
                     use! dbCtx = getDbContext ictx
+                    lastCtx <- Some dbCtx
+                    // The instance is disposed after the first touch.
+                    let touchAccessedAt = touchAccessedAt && attempt = 0
 
                     let proceed (cancellationToken: CancellationToken) =
                         dbCtx.CancellationToken <- cancellationToken
@@ -780,7 +784,13 @@ type HttpJobUtils
                     result <- Some res
                 with
                 | :? ConcurrentUpdateException as e ->
-                    if attempt >= maxConcurrentRetries then
+                    let hasExternalEffects =
+                        lastCtx |> Option.exists (fun dbCtx -> dbCtx.HasExternalEffects)
+
+                    if hasExternalEffects then
+                        logger.LogError(e, "Concurrent update exception; not retrying because of external side effects")
+                        result <- Some(jobError RIConcurrentUpdate)
+                    elif attempt >= maxConcurrentRetries then
                         logger.LogError(e, "Concurrent update exception (giving up after {Attempt} retries)", attempt)
                         result <- Some(jobError RIConcurrentUpdate)
                     else

@@ -1024,6 +1024,7 @@ for insert into
 
                 let mutable cancellationToken = initialCancellationToken
                 let mutable commitCancellationToken = initialCancellationToken
+                let mutable hasExternalEffects = false
 
                 let migrate () =
                     task {
@@ -1623,6 +1624,10 @@ for insert into
                         member this.CommitCancellationToken
                             with get () = commitCancellationToken
                             and set value = commitCancellationToken <- value
+
+                        member this.HasExternalEffects
+                            with get () = hasExternalEffects
+                            and set value = hasExternalEffects <- value
 
                         member this.Layout = oldState.Context.Layout
                         member this.UserViews = oldState.Context.UserViews

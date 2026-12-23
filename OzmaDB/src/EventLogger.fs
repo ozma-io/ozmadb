@@ -35,7 +35,15 @@ type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
         boundedOptions.SingleWriter <- false
         boundedOptions.FullMode <- BoundedChannelFullMode.DropOldest
 
-    let chan = Channel.CreateBounded<string * EventEntry>(boundedOptions)
+    let mutable droppedCount = 0L
+
+    // With `DropOldest` writes always succeed, so this callback is the only way to notice lost entries.
+    let chan =
+        Channel.CreateBounded<string * EventEntry>(
+            boundedOptions,
+            Action<string * EventEntry>(fun _ -> ignore <| Interlocked.Increment(&droppedCount))
+        )
+
     let logger = loggerFactory.CreateLogger<EventLogger>()
 
     let sampleRate =
@@ -153,6 +161,11 @@ type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
                                     return Task.NextLoop()
                             }
 
+                    let dropped = Interlocked.Exchange(&droppedCount, 0L)
+
+                    if dropped > 0L then
+                        logger.LogWarning("Event queue is full; dropped {count} oldest entries", dropped)
+
                     let mutable totalChanged = 0
 
                     for KeyValue(connectionString, transaction) in databaseConnections do
@@ -170,5 +183,4 @@ type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
         if shouldKeep entry then
             let sanitized = sanitizeEntry entry
 
-            if not <| chan.Writer.TryWrite((connectionString, sanitized)) then
-                logger.LogWarning("Event queue is full; dropping event entry")
+            ignore <| chan.Writer.TryWrite((connectionString, sanitized))

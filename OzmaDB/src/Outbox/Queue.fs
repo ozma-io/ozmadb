@@ -91,8 +91,10 @@ let private parseClaimedOutboxMessage (row: (SQL.SQLName * SQL.SimpleValueType *
       CallbackName = parseOptionalString 10 "callback_name"
       CallbackArgs = parseJsonValue 11 }
 
+/// The lease must outlive the longest possible delivery, otherwise another worker sends the same request.
 let tryClaimDueOutboxMessage
     (query: QueryConnection)
+    (leaseSeconds: int)
     (cancellationToken: CancellationToken)
     : Task<ClaimedOutboxMessage option> =
     task {
@@ -110,7 +112,7 @@ WITH claimed AS (
   FOR UPDATE SKIP LOCKED
 )
 UPDATE %s AS m
-SET locked_until = transaction_timestamp() + INTERVAL '30 seconds',
+SET locked_until = transaction_timestamp() + make_interval(secs => %s),
     attempts = m.attempts + 1
 FROM claimed AS c
 WHERE m.id = c.id
@@ -130,6 +132,7 @@ RETURNING
 """
                 outboxTableName
                 outboxTableName
+                (SQL.renderSqlInt leaseSeconds)
 
         match! query.ExecuteRowValuesQuery q Map.empty cancellationToken with
         | None -> return None
@@ -227,7 +230,9 @@ let failClaimedOutboxMessage
         let attemptsExceeded = message.Attempts > message.MaxRetries
 
         let retrySeconds =
-            min 300 (max 5 ((max 1 message.RetryBaseDelayMs) * (pown 2 (message.Attempts - 1)) / 1000))
+            let exponent = message.Attempts - 1 |> max 0 |> min 30
+            let delayMs = int64 (max 1 message.RetryBaseDelayMs) <<< exponent
+            int (min 300L (max 5L (delayMs / 1000L)))
 
         let statusCodeSql =
             match statusCode with
