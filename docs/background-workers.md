@@ -24,3 +24,5 @@ Delivery is still at-least-once: if OzmaDB is killed after the request is sent a
 ## HTTP requests and conflicts
 
 OzmaDB retries an API request from the start when its transaction conflicts with another one. After `OzmaDB.httpRequest` with any method except `GET`, `HEAD` and `OPTIONS` it returns the `concurrentUpdate` error instead, because the retry would send the request twice. Use the outbox for requests that change something.
+
+The same applies to time triggers and scheduled actions, but any failed job, including one that failed because of a conflict, is started again after a delay. Requests that must not be repeated belong in the outbox.

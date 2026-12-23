@@ -136,11 +136,13 @@ type TimeTriggersWorker
             let jobToken = jobCts.Token
             let mutable attempt = 0
             let mutable result: Result<unit, string> option = None
+            let mutable lastCtx: IContext option = None
 
             while Option.isNone result do
                 try
                     let! cache = instancesCache.GetContextCache(connectionString)
                     use! ctx = cache.GetCache(cancellationToken)
+                    lastCtx <- Some ctx
                     ctx.CancellationToken <- jobToken
                     ctx.CommitCancellationToken <- jobToken
 
@@ -224,7 +226,10 @@ type TimeTriggersWorker
                             result <- Some(Error err)
                 with
                 | :? ConcurrentUpdateException as e ->
-                    if attempt >= maxSerializableRetries then
+                    let hasExternalEffects =
+                        lastCtx |> Option.exists (fun ctx -> ctx.HasExternalEffects)
+
+                    if hasExternalEffects || attempt >= maxSerializableRetries then
                         logger.LogError(
                             e,
                             "Concurrent update on time trigger {trigger} (task {id}); giving up after {attempt} retries",
@@ -267,11 +272,13 @@ type TimeTriggersWorker
             let jobToken = jobCts.Token
             let mutable attempt = 0
             let mutable result: Result<unit, string> option = None
+            let mutable lastCtx: IContext option = None
 
             while Option.isNone result do
                 try
                     let! cache = instancesCache.GetContextCache(connectionString)
                     use! ctx = cache.GetCache(cancellationToken)
+                    lastCtx <- Some ctx
                     ctx.CancellationToken <- jobToken
                     ctx.CommitCancellationToken <- jobToken
 
@@ -363,7 +370,10 @@ type TimeTriggersWorker
                             result <- Some(Error err)
                 with
                 | :? ConcurrentUpdateException as e ->
-                    if attempt >= maxSerializableRetries then
+                    let hasExternalEffects =
+                        lastCtx |> Option.exists (fun ctx -> ctx.HasExternalEffects)
+
+                    if hasExternalEffects || attempt >= maxSerializableRetries then
                         logger.LogError(
                             e,
                             "Concurrent update on action schedule {action} (id {id}); giving up after {attempt} retries",

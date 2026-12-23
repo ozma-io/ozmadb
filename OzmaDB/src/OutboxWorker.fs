@@ -259,7 +259,12 @@ type OutboxWorker
                         }
 
                     let failed (status: int option) (body: string) (error: string) =
-                        logger.LogWarning("Outbox delivery failed for message {id}: {error}", claimed.Id, error)
+                        // URLs and response bodies may contain secrets; the full error is in the outbox table.
+                        logger.LogWarning(
+                            "Outbox delivery failed for message {id}, status {status}",
+                            claimed.Id,
+                            Option.toNullable status
+                        )
 
                         let persist query cancellationToken =
                             failClaimedOutboxMessage query claimed status error cancellationToken
