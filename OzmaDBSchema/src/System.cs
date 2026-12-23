@@ -131,9 +131,73 @@ namespace OzmaDBSchema.System
         public DbSet<Action> Actions { get; set; } = null!;
 
         [Entity("full_name", SaveRestoreKey = "name", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, TriggersMigration = true)]
+        [ComputedField("full_name", "schema_id=>__main || '.' || name")]
+        [UniqueConstraint("name", new[] { "schema_id", "name" }, IsAlternateKey = true)]
+        [CheckConstraint("hour_range", "hour >= 0 AND hour < 24")]
+        [CheckConstraint("minute_range", "minute >= 0 AND minute < 60")]
+        [CheckConstraint(
+            "schedule_mode_valid",
+            "(schedule_type = 'DAILY' AND run_at IS NULL) OR (schedule_type = 'ONCE' AND run_at IS NOT NULL)"
+        )]
+        [Attributes.Index("locked_until", new[] { "\"locked_until\"" })]
+        [Attributes.Index("action_name", new[] { "\"schema_id\"", "\"action_name\"" })]
+        public DbSet<ActionSchedule> ActionSchedules { get; set; } = null!;
+
+        [Entity("id", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, IsHidden = true, TriggersMigration = true)]
+        [Attributes.Index(
+            "due_pending",
+            new[] { "\"due_at\"", "\"id\"" },
+            Predicate = "\"completed_at\" IS NULL"
+        )]
+        [Attributes.Index("locked_until", new[] { "\"locked_until\"" })]
+        [Attributes.Index("created_at", new[] { "\"created_at\"" })]
+        public DbSet<OutboxMessage> OutboxMessages { get; set; } = null!;
+
+        [Entity("full_name", SaveRestoreKey = "name", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, TriggersMigration = true)]
         [ComputedField("full_name", "schema_id=>__main || '.' || trigger_entity_id=>__main || '.' || name")]
         [UniqueConstraint("name", new[] { "schema_id", "trigger_entity_id", "name" }, IsAlternateKey = true)]
         public DbSet<Trigger> Triggers { get; set; } = null!;
+
+        [Entity("id", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, IsHidden = true, TriggersMigration = true)]
+        [UniqueConstraint(
+            "task",
+            new[]
+            {
+                "trigger_schema",
+                "trigger_entity_schema",
+                "trigger_entity_name",
+                "trigger_name",
+                "event_entity_schema",
+                "event_entity_name",
+                "row_id",
+                "field_name"
+            },
+            IsAlternateKey = true
+        )]
+        [Attributes.Index("due_at", new[] { "\"due_at\"", "\"id\"" })]
+        [Attributes.Index("locked_until", new[] { "\"locked_until\"" })]
+        [Attributes.Index("root_row", new[] { "\"root_entity_schema\"", "\"root_entity_name\"", "\"row_id\"" })]
+        public DbSet<TimeTriggerTask> TimeTriggerTasks { get; set; } = null!;
+
+        [Entity("id", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, IsHidden = true, TriggersMigration = true)]
+        [UniqueConstraint(
+            "task",
+            new[]
+            {
+                "trigger_schema",
+                "trigger_entity_schema",
+                "trigger_entity_name",
+                "trigger_name",
+                "event_entity_schema",
+                "event_entity_name",
+                "row_id",
+                "field_name"
+            },
+            IsAlternateKey = true
+        )]
+        [Attributes.Index("fired_at", new[] { "\"fired_at\"", "\"id\"" })]
+        [Attributes.Index("root_row", new[] { "\"root_entity_schema\"", "\"root_entity_name\"", "\"row_id\"" })]
+        public DbSet<TimeTriggerFired> TimeTriggerFiredRows { get; set; } = null!;
 
         [Entity("name")]
         [Attributes.Index("name", new[] { "lower(name)" }, IsUnique = true)]
@@ -299,6 +363,8 @@ namespace OzmaDBSchema.System
         public List<FieldAttributes>? FieldsAttributes { get; set; }
         public List<Module>? Modules { get; set; }
         public List<Action>? Actions { get; set; }
+        public List<ActionSchedule>? ActionSchedules { get; set; }
+        public List<OutboxMessage>? OutboxMessages { get; set; }
         public List<Trigger>? Triggers { get; set; }
         public UserViewGenerator? UserViewGenerator { get; set; }
         public List<UserView>? UserViews { get; set; }
@@ -867,9 +933,244 @@ namespace OzmaDBSchema.System
         [ColumnField("bool", Default = "false")]
         public bool OnDelete { get; set; }
 
+        [ColumnField("array(string)", Default = "array[]")]
+        public string[] OnTimeFields { get; set; } = new string[0];
+
+        [ColumnField("int", Default = "0")]
+        public int OnTimeOffsetValue { get; set; }
+
+        [ColumnField("enum('MINUTES', 'HOURS', 'DAYS')", Default = "'MINUTES'")]
+        [Required]
+        public string OnTimeOffsetUnit { get; set; } = "MINUTES";
+
         [ColumnField("string")]
         [Required]
         public string Procedure { get; set; } = null!;
+    }
+
+    public class ActionSchedule
+    {
+        public int Id { get; set; }
+
+        [ColumnField("reference(public.schemas)")]
+        public int SchemaId { get; set; }
+        public Schema? Schema { get; set; }
+
+        [ColumnField("string")]
+        [Required]
+        public string Name { get; set; } = null!;
+
+        [ColumnField("string")]
+        [Required]
+        public string ActionName { get; set; } = null!;
+
+        [ColumnField("json", Default = "{}")]
+        [Column(TypeName = "jsonb")]
+        [Required]
+        public string Args { get; set; } = "{}";
+
+        [ColumnField("bool", Default = "true")]
+        public bool IsEnabled { get; set; } = true;
+
+        [ColumnField("enum('DAILY', 'ONCE')", Default = "'DAILY'")]
+        [Required]
+        public string ScheduleType { get; set; } = "DAILY";
+
+        [ColumnField("int", Default = "0")]
+        public int Hour { get; set; }
+
+        [ColumnField("int", Default = "0")]
+        public int Minute { get; set; }
+
+        [ColumnField("datetime")]
+        public Instant? RunAt { get; set; }
+
+        [ColumnField("datetime")]
+        public Instant? LastRunAt { get; set; }
+
+        [ColumnField("datetime")]
+        public Instant? LockedUntil { get; set; }
+
+        [ColumnField("int", Default = "0")]
+        public int Attempts { get; set; }
+
+        [ColumnField("string")]
+        public string? LastError { get; set; }
+    }
+
+    public class TimeTriggerTask
+    {
+        public int Id { get; set; }
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerSchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerEntitySchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerEntityName { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerName { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string EventEntitySchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string EventEntityName { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string RootEntitySchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string RootEntityName { get; set; } = null!;
+
+        [ColumnField("int", IsImmutable = true)]
+        public int RowId { get; set; }
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string FieldName { get; set; } = null!;
+
+        [ColumnField("int")]
+        public int OffsetValue { get; set; }
+
+        [ColumnField("enum('MINUTES', 'HOURS', 'DAYS')")]
+        [Required]
+        public string OffsetUnit { get; set; } = "MINUTES";
+
+        [ColumnField("datetime")]
+        public Instant DueAt { get; set; }
+
+        [ColumnField("datetime")]
+        public Instant? LockedUntil { get; set; }
+
+        [ColumnField("int", Default = "0")]
+        public int Attempts { get; set; }
+
+        [ColumnField("string")]
+        public string? LastError { get; set; }
+    }
+
+    public class TimeTriggerFired
+    {
+        public int Id { get; set; }
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerSchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerEntitySchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerEntityName { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string TriggerName { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string EventEntitySchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string EventEntityName { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string RootEntitySchema { get; set; } = null!;
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string RootEntityName { get; set; } = null!;
+
+        [ColumnField("int", IsImmutable = true)]
+        public int RowId { get; set; }
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string FieldName { get; set; } = null!;
+
+        [ColumnField("int", IsImmutable = true)]
+        public int OffsetValue { get; set; }
+
+        [ColumnField("enum('MINUTES', 'HOURS', 'DAYS')", IsImmutable = true)]
+        [Required]
+        public string OffsetUnit { get; set; } = "MINUTES";
+
+        [ColumnField("datetime", IsImmutable = true)]
+        public Instant DueAt { get; set; }
+
+        [ColumnField("datetime", IsImmutable = true)]
+        public Instant FiredAt { get; set; }
+    }
+
+    public class OutboxMessage
+    {
+        public int Id { get; set; }
+
+        [ColumnField("reference(public.schemas) on delete set null")]
+        public int? SchemaId { get; set; }
+        public Schema? Schema { get; set; }
+
+        [ColumnField("string", IsImmutable = true, Default = "'POST'")]
+        [Required]
+        public string Method { get; set; } = "POST";
+
+        [ColumnField("string", IsImmutable = true)]
+        [Required]
+        public string Url { get; set; } = null!;
+
+        [ColumnField("json", IsImmutable = true, Default = "{}")]
+        [Column(TypeName = "jsonb")]
+        [Required]
+        public string Headers { get; set; } = "{}";
+
+        [ColumnField("string", IsImmutable = true)]
+        public string? Body { get; set; }
+
+        [ColumnField("int")]
+        public int? TimeoutMs { get; set; }
+
+        [ColumnField("int", Default = "3")]
+        public int MaxRetries { get; set; } = 3;
+
+        [ColumnField("int", Default = "250")]
+        public int RetryBaseDelayMs { get; set; } = 250;
+
+        [ColumnField("datetime")]
+        public Instant DueAt { get; set; }
+
+        [ColumnField("datetime")]
+        public Instant? LockedUntil { get; set; }
+
+        [ColumnField("datetime")]
+        public Instant? CompletedAt { get; set; }
+
+        [ColumnField("int", Default = "0")]
+        public int Attempts { get; set; } = 0;
+
+        [ColumnField("int")]
+        public int? LastStatusCode { get; set; }
+
+        [ColumnField("string")]
+        public string? LastError { get; set; }
+
+        [ColumnField("datetime", IsImmutable = true)]
+        public Instant CreatedAt { get; set; }
     }
 
     public class User

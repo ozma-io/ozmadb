@@ -158,7 +158,8 @@ type ContextCacheParams =
       AllowAutoMark: bool
       Preload: HashedPreload
       ConnectionString: string
-      EventLogger: EventLogger }
+      EventLogger: EventLogger
+      JSHostSettings: JSHostSettings }
 
 type ContextCacheStore(cacheParams: ContextCacheParams) =
     let preload = cacheParams.Preload.Preload
@@ -493,7 +494,7 @@ for insert into
                 { Files = files
                   SearchPath = seq { moduleDirectory } }
 
-            OzmaJSEngine(runtime, env))
+            OzmaJSEngine(runtime, env, cacheParams.JSHostSettings))
 
     let rec finishColdRebuild
         (transaction: DatabaseTransaction)
