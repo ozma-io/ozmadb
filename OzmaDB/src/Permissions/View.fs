@@ -157,6 +157,7 @@ type private PermissionsApplier
             | _ -> failwith "SELECT annotation is required"
 
         { Columns = Array.map applyToSelectedColumn query.Columns
+          Distinct = query.Distinct
           From = from
           Where = where
           GroupBy = Array.map applyToValueExpr query.GroupBy
@@ -216,7 +217,7 @@ type private PermissionsApplier
                 { Type = join.Type
                   A = applyToFromExpr join.A
                   B = applyToFromExpr join.B
-                  Condition = applyToValueExpr join.Condition }
+                  Condition = Option.map applyToValueExpr join.Condition }
 
     and applyToInsertValue =
         function
