@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds a host-native, framework-dependent OzmaDB into tests/introspection/.server and runs it
 # with dev/config.introspection-test.json on 127.0.0.1:5099.
+# Set OZMADB_TEST_CONFIG to use another config.
 #
 # Usage: run_server.sh [--background | --stop]
 #   (default)     run in the foreground
@@ -14,6 +15,7 @@ out_dir="$server_dir/bin"
 pid_file="$server_dir/server.pid"
 log_file="$server_dir/server.log"
 url="http://127.0.0.1:5099"
+config="${OZMADB_TEST_CONFIG:-dev/config.introspection-test.json}"
 
 stop_server() {
     if [ -f "$pid_file" ]; then
@@ -89,11 +91,11 @@ if [ "$rid" != "linux-x64" ]; then
 fi
 
 if [ "$mode" = "foreground" ]; then
-    exec "$out_dir/OzmaDB" dev/config.introspection-test.json
+    exec "$out_dir/OzmaDB" "$config"
 fi
 
 stop_server >/dev/null
-nohup "$out_dir/OzmaDB" dev/config.introspection-test.json >"$log_file" 2>&1 &
+nohup "$out_dir/OzmaDB" "$config" >"$log_file" 2>&1 &
 echo $! >"$pid_file"
 
 for _ in $(seq 1 90); do
