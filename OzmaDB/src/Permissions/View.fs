@@ -26,14 +26,18 @@ type private PermissionsApplier
         arguments <- newArguments
         restr
 
-    let rec buildSelectUpdateRestriction entityRef =
+    // Entities read `WITH SUPERUSER ROLE` are skipped by the callers. Any other missing entity means
+    // that its usage was not tracked, so we must not run the query without restrictions.
+    let getAllowedEntity (entityRef: OzmaQL.ResolvedEntityRef) =
         match Map.tryFind entityRef allowedDatabase with
-        | None -> None
-        | Some filter ->
-            filter.SelectUpdate
-            |> Option.get
-            |> filterToOption
-            |> Option.map (compileSingleRestriction entityRef)
+        | Some allowed -> allowed
+        | None -> raisef PermissionsApplyException "Access denied to entity %O" entityRef
+
+    let rec buildSelectUpdateRestriction entityRef =
+        (getAllowedEntity entityRef).SelectUpdate
+        |> Option.get
+        |> filterToOption
+        |> Option.map (compileSingleRestriction entityRef)
 
     and getSelectUpdateRestriction = memoizeN buildSelectUpdateRestriction
 
@@ -48,13 +52,10 @@ type private PermissionsApplier
         |> Option.map (restrictionToDMLExpr entityRef newTableName)
 
     let rec buildDeleteRestriction entityRef =
-        match Map.tryFind entityRef allowedDatabase with
-        | None -> None
-        | Some filter ->
-            filter.Delete
-            |> Option.get
-            |> filterToOption
-            |> Option.map (compileSingleRestriction entityRef)
+        (getAllowedEntity entityRef).Delete
+        |> Option.get
+        |> filterToOption
+        |> Option.map (compileSingleRestriction entityRef)
 
     and getDeleteRestriction = memoizeN buildDeleteRestriction
 
@@ -124,8 +125,8 @@ type private PermissionsApplier
                     if entityInfo.AsRoot then
                         let newWhere = Option.unionWith (curry VEAnd) where entityInfo.Check
                         (from, newWhere, joins)
+                    // We restrict them in FROM expression.
                     else if not entityInfo.IsInner then
-                        // We restrict them in FROM expression.
                         let newWhere = Option.unionWith (curry VEAnd) where entityInfo.Check
                         (from, newWhere, joins)
                     else

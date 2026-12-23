@@ -1094,6 +1094,8 @@ type private QueryCompiler
     let mutable arguments = initialArguments
     let mutable usedDatabase = emptyUsedDatabase
     let mutable asRootEntities: Set<ResolvedEntityRef> = Set.empty
+    // Entities that are also read or changed with the permissions of the current role.
+    let mutable restrictedEntities: Set<ResolvedEntityRef> = Set.empty
     let mutable referenceArgumentCache: Map<string, SQL.SelectExpr> = Map.empty
     let requestLinesNumberPlaceholderId = arguments.NextPlaceholderId
 
@@ -1417,6 +1419,9 @@ type private QueryCompiler
               MainSubEntity = None
               Attributes = emptyEntityAttributes }
 
+        if not opEntity.AsRoot then
+            restrictedEntities <- Set.add entityRef restrictedEntities
+
         usedDatabase <- addUsedEntityRef entityRef usedEntitySelect usedDatabase
 
         (newAlias, fromInfo, fTable)
@@ -1553,6 +1558,9 @@ type private QueryCompiler
         let newFieldInfo = newEntity.FindField arrow.Name |> Option.get
         let newColumnName = resolvedFieldColumnName newFieldInfo.Field
         usedDatabase <- addUsedEntityRef newEntityRef usedEntitySelect usedDatabase
+
+        if not args.AsRoot then
+            restrictedEntities <- Set.add newEntityRef restrictedEntities
 
         let pathKey =
             { Table = (Option.get args.TableRef).Name
@@ -3292,6 +3300,7 @@ type private QueryCompiler
             if from.AsRoot then
                 asRootEntities <- Set.add entityRef asRootEntities
             else
+                restrictedEntities <- Set.add entityRef restrictedEntities
                 usedDatabase <- addUsedEntityRef entityRef usedEntitySelect usedDatabase
 
             let res =
@@ -3450,6 +3459,7 @@ type private QueryCompiler
             { usedEntityInsert with
                 Fields = usedFields }
 
+        restrictedEntities <- Set.add entityRef restrictedEntities
         usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
 
         let compileField fieldName (field: ResolvedColumnField) =
@@ -3526,6 +3536,7 @@ type private QueryCompiler
                 { usedEntityUpdate with
                     Fields = Map.singleton name usedFieldUpdate }
 
+            restrictedEntities <- Set.add entityRef restrictedEntities
             usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
             (paths, SQL.UAESet(compileAssignField name, newExpr))
         | UAESelect(cols, select) ->
@@ -3536,6 +3547,7 @@ type private QueryCompiler
                 { usedEntityUpdate with
                     Fields = cols |> Seq.map (fun name -> (name, usedFieldUpdate)) |> Map.ofSeq }
 
+            restrictedEntities <- Set.add entityRef restrictedEntities
             usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
             (paths0, SQL.UAESelect(newCols, newSelect))
 
@@ -3688,12 +3700,14 @@ type private QueryCompiler
                 { usedEntityUpdate with
                     Fields = Map.singleton name usedFieldUpdate }
 
+            restrictedEntities <- Set.add entityRef restrictedEntities
             usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
         | UAESelect(cols, expr) ->
             let usedEntity =
                 { usedEntityUpdate with
                     Fields = cols |> Seq.map (fun name -> (name, usedFieldUpdate)) |> Map.ofSeq }
 
+            restrictedEntities <- Set.add entityRef restrictedEntities
             usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
 
     and compileUpdateExpr
@@ -3703,6 +3717,7 @@ type private QueryCompiler
         : TempSelectInfo * SQL.UpdateExpr =
         let (selectInfo, ret) = compileGenericUpdateExpr flags ctx update
         let entityRef = getResolvedEntityRef update.Entity.Ref
+        restrictedEntities <- Set.add entityRef restrictedEntities
         usedDatabase <- addUsedEntityRef entityRef usedEntityUpdate usedDatabase
         (selectInfo, ret)
 
@@ -3723,6 +3738,7 @@ type private QueryCompiler
 
         let (selectInfo, updateRet) = compileGenericUpdateExpr flags ctx update
         let entityRef = getResolvedEntityRef update.Entity.Ref
+        restrictedEntities <- Set.add entityRef restrictedEntities
         usedDatabase <- addUsedEntityRef entityRef usedEntityDelete usedDatabase
 
         let ret =
@@ -3849,7 +3865,10 @@ type private QueryCompiler
     member this.ColumnName name = columnName name
 
     member this.UsedDatabase =
-        if Set.isEmpty asRootEntities then
+        // An entity which is read both ways still needs its permissions checked.
+        let rootOnlyEntities = Set.difference asRootEntities restrictedEntities
+
+        if Set.isEmpty rootOnlyEntities then
             usedDatabase
         else
             let filterEntity (schemaName: SchemaName) (entityName: EntityName) =
@@ -3857,7 +3876,7 @@ type private QueryCompiler
                     Set.contains
                         { Schema = schemaName
                           Name = entityName }
-                        asRootEntities
+                        rootOnlyEntities
                 )
 
             let schemas =
