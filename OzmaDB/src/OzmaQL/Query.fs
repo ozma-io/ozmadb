@@ -188,6 +188,10 @@ let private getSingleRowQuery (viewExpr: CompiledViewExpr) : (ColumnType[] * SQL
     if Array.isEmpty colTypes then
         None
     else
+        // Some metadata expressions are compiled into SingleRow columns but rely on CTEs
+        // defined on the main query. Keep those CTEs available as a fallback.
+        let ctes = Option.orElse viewExpr.SingleRowQuery.CTEs viewExpr.Query.Expression.CTEs
+
         let query =
             { SQL.emptySingleSelectExpr with
                 Columns =
@@ -195,8 +199,264 @@ let private getSingleRowQuery (viewExpr: CompiledViewExpr) : (ColumnType[] * SQL
                     |> Seq.map (fun (info, col) -> SQL.SCExpr(Some info.Name, col))
                     |> Seq.toArray }
 
-        let select = SQL.selectExpr (SQL.SSelect query)
+        let select =
+            { SQL.selectExpr (SQL.SSelect query) with
+                CTEs = ctes }
+
         Some(colTypes, select)
+
+let private stripTopLevelLimitOffset (select: SQL.SelectExpr) : SQL.SelectExpr =
+    let tree =
+        match select.Tree with
+        | SQL.SSelect query ->
+            let orderLimit =
+                { query.OrderLimit with
+                    Limit = None
+                    Offset = None }
+
+            SQL.SSelect { query with OrderLimit = orderLimit }
+        | SQL.SSetOp setOp ->
+            let orderLimit =
+                { setOp.OrderLimit with
+                    Limit = None
+                    Offset = None }
+
+            SQL.SSetOp { setOp with OrderLimit = orderLimit }
+        | (SQL.SValues _ as values) -> values
+
+    { select with Tree = tree }
+
+// Collect all table names referenced in a ValueExpr (via VEColumn).
+let private collectReferencedTables (expr: SQL.ValueExpr) : Set<SQL.TableName> =
+    let mutable tables = Set.empty
+
+    let rec traverse =
+        function
+        | SQL.VEColumn col ->
+            match col.Table with
+            | Some t -> tables <- Set.add t.Name tables
+            | None -> ()
+        | SQL.VENot e -> traverse e
+        | SQL.VEOr(a, b)
+        | SQL.VEAnd(a, b)
+        | SQL.VEBinaryOp(a, _, b)
+        | SQL.VEDistinct(a, b)
+        | SQL.VENotDistinct(a, b)
+        | SQL.VEAny(a, _, b)
+        | SQL.VEAll(a, _, b)
+        | SQL.VEArrayIndex(a, b)
+        | SQL.VESimilarTo(a, b)
+        | SQL.VENotSimilarTo(a, b) ->
+            traverse a
+            traverse b
+        | SQL.VEIn(e, vals) ->
+            traverse e
+            Array.iter traverse vals
+        | SQL.VENotIn(e, vals) ->
+            traverse e
+            Array.iter traverse vals
+        | SQL.VEBetween(a, b, c)
+        | SQL.VENotBetween(a, b, c) ->
+            traverse a
+            traverse b
+            traverse c
+        | SQL.VEIsNull e
+        | SQL.VEIsNotNull e
+        | SQL.VECast(e, _) -> traverse e
+        | SQL.VEInQuery(e, _)
+        | SQL.VENotInQuery(e, _) ->
+            // Subqueries have their own scope — only traverse the outer expr.
+            traverse e
+        | SQL.VESpecialFunc(_, args)
+        | SQL.VEFunc(_, args)
+        | SQL.VEArray args -> Array.iter traverse args
+        | SQL.VEAggFunc(_, aggExpr, filter) ->
+            match aggExpr with
+            | SQL.AEAll(exprs, _) -> Array.iter traverse exprs
+            | SQL.AEDistinct(e, _) -> traverse e
+            | SQL.AEStar -> ()
+
+            Option.iter traverse filter
+        | SQL.VEWindowFunc(_, args, _) -> Array.iter traverse args
+        | SQL.VECase(cases, def) ->
+            Array.iter
+                (fun (cond, res) ->
+                    traverse cond
+                    traverse res)
+                cases
+
+            Option.iter traverse def
+        | SQL.VEExists _ // subquery — own scope
+        | SQL.VESubquery _ // subquery — own scope
+        | SQL.VEValue _
+        | SQL.VEPlaceholder _ -> ()
+
+    traverse expr
+    tables
+
+// Get the effective alias name of a FromExpr's rightmost table (the B side of a JOIN).
+let private fromExprAliasName (from: SQL.FromExpr) : SQL.TableName option =
+    match from with
+    | SQL.FTable ft ->
+        match ft.Alias with
+        | Some a -> Some a.Name
+        | None -> Some ft.Table.Name
+    | SQL.FTableExpr fte ->
+        match fte.Alias with
+        | Some a -> Some a.Name
+        | None -> None
+    | SQL.FJoin _ ->
+        // Joins don't have a single top-level alias.
+        None
+
+// Collect all tables referenced in JOIN ON conditions throughout a FROM tree.
+// This is needed so we don't strip a LEFT JOIN whose alias is used in another JOIN's condition.
+let rec private collectJoinConditionTables (from: SQL.FromExpr) : Set<SQL.TableName> =
+    match from with
+    | SQL.FJoin join ->
+        let fromCondition =
+            join.Condition
+            |> Option.map collectReferencedTables
+            |> Option.defaultValue Set.empty
+
+        let fromA = collectJoinConditionTables join.A
+        let fromB = collectJoinConditionTables join.B
+        Set.union fromCondition (Set.union fromA fromB)
+    | _ -> Set.empty
+
+// Recursively strip LEFT JOINs whose right side is not referenced in the given set of used tables.
+// Returns None if the entire FROM clause was stripped (shouldn't happen in practice).
+let rec private stripUnusedLeftJoins (usedTables: Set<SQL.TableName>) (from: SQL.FromExpr) : SQL.FromExpr option =
+    match from with
+    | SQL.FJoin join when join.Type = SQL.Left ->
+        // Check if the right side's alias is used.
+        let rightAlias = fromExprAliasName join.B
+
+        let rightUsed =
+            match rightAlias with
+            | Some alias -> Set.contains alias usedTables
+            | None -> true // Can't determine — keep it.
+
+        if rightUsed then
+            // Right side is used; recurse into left side too.
+            match stripUnusedLeftJoins usedTables join.A with
+            | Some newA -> Some(SQL.FJoin { join with A = newA })
+            | None -> Some from // Left got stripped away entirely — keep original
+        else
+            // Right side not used — drop this JOIN entirely, keep only the left side.
+            stripUnusedLeftJoins usedTables join.A
+    | SQL.FJoin join ->
+        // Non-LEFT join — must keep, but recurse into left side.
+        match stripUnusedLeftJoins usedTables join.A with
+        | Some newA -> Some(SQL.FJoin { join with A = newA })
+        | None -> Some from
+    | _ -> Some from
+
+// Build a minimal count query from a SingleSelectExpr.
+// - Drops ORDER BY (never affects row count).
+// - Drops all SELECT columns (replaced by count(*)).
+// - Strips LEFT JOINs not referenced in WHERE or GROUP BY.
+// - If query has GROUP BY or DISTINCT, wraps in outer SELECT count(*).
+let private buildCountSingleSelect (query: SQL.SingleSelectExpr) : SQL.SelectExpr =
+    let countAll =
+        SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "count", SQL.AEStar, None))
+
+    let noOrderLimit =
+        { query.OrderLimit with
+            OrderBy = [||]
+            Limit = None
+            Offset = None }
+
+    // Collect tables used in WHERE and GROUP BY.
+    // We do NOT include SELECT columns because those get replaced by count(*).
+    // We also include tables referenced in JOIN ON conditions so we don't accidentally
+    // strip a LEFT JOIN whose alias is used by another JOIN's condition.
+    let usedTables =
+        let fromWhere =
+            query.Where
+            |> Option.map collectReferencedTables
+            |> Option.defaultValue Set.empty
+
+        let fromGroupBy =
+            query.GroupBy
+            |> Array.map collectReferencedTables
+            |> Array.fold Set.union Set.empty
+
+        let fromJoinConditions =
+            query.From
+            |> Option.map collectJoinConditionTables
+            |> Option.defaultValue Set.empty
+
+        Set.union fromWhere (Set.union fromGroupBy fromJoinConditions)
+
+    let strippedFrom = query.From |> Option.bind (stripUnusedLeftJoins usedTables)
+
+    if not (Array.isEmpty query.GroupBy) || query.Distinct then
+        // GROUP BY or DISTINCT: the number of output rows = number of groups/distinct combos.
+        // We can't simply replace columns — wrap in outer count.
+        let inner =
+            { query with
+                Columns = [| SQL.SCExpr(None, SQL.VEValue SQL.VNull) |] // SELECT NULL — minimal
+                OrderLimit = noOrderLimit
+                From = strippedFrom }
+
+        let innerAlias: SQL.TableAlias =
+            { Name = SQL.SQLName "__count_inner"
+              Columns = None }
+
+        let outer =
+            { SQL.emptySingleSelectExpr with
+                Columns = [| countAll |]
+                From = Some(SQL.FTableExpr(SQL.subSelectExpr innerAlias (SQL.selectExpr (SQL.SSelect inner)))) }
+
+        SQL.selectExpr (SQL.SSelect outer)
+    else
+        // Simple case: replace columns with count(*), strip ORDER BY and unused LEFT JOINs.
+        let simplified =
+            { query with
+                Columns = [| countAll |]
+                OrderLimit = noOrderLimit
+                From = strippedFrom }
+
+        SQL.selectExpr (SQL.SSelect simplified)
+
+// Build a count query from a full SelectExpr, stripping everything unnecessary.
+let private buildCountQuery (select: SQL.SelectExpr) : SQL.SelectExpr =
+    // Strip top-level CTEs from count — they may be needed if referenced in WHERE,
+    // but since we strip LEFT JOINs (which are the main CTE consumers), keep CTEs for safety.
+    match select.Tree with
+    | SQL.SSelect query ->
+        { (buildCountSingleSelect query) with
+            CTEs = select.CTEs }
+    | SQL.SSetOp _
+    | SQL.SValues _ ->
+        // For set operations and VALUES, fall back to wrapping.
+        let noLimit = stripTopLevelLimitOffset select
+
+        let outerAlias: SQL.TableAlias =
+            { Name = SQL.SQLName "__request_lines_number"
+              Columns = None }
+
+        SQL.selectExpr (
+            SQL.SSelect
+                { SQL.emptySingleSelectExpr with
+                    Columns = [| SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "count", SQL.AEStar, None)) |]
+                    From = Some(SQL.FTableExpr(SQL.subSelectExpr outerAlias noLimit)) }
+        )
+
+let private getTotalRowsCountQuery (rowsQuery: SQL.SelectExpr) : string =
+    let countQuery = buildCountQuery rowsQuery
+    countQuery.ToSQLString()
+
+let private requestLinesRowAttributeName = OzmaQLName "__request_lines_number"
+let private requestLinesRowColumnName = SQL.SQLName "__request_lines_number"
+
+let private getRequestLinesRowsQuery (baseExpr: SQL.SelectExpr) (rowsExpr: SQL.SelectExpr) : string =
+    sprintf
+        "WITH __request_lines_base AS (%s), __request_lines_chunk AS (%s) SELECT __request_lines_meta.total AS %s, __request_lines_chunk.* FROM __request_lines_chunk CROSS JOIN (SELECT count(*)::integer AS total FROM __request_lines_base) __request_lines_meta"
+        (baseExpr.ToSQLString())
+        (rowsExpr.ToSQLString())
+        (string requestLinesRowColumnName)
 
 let private parseAttributesResult
     (columns: ColumnType[])
@@ -459,55 +719,141 @@ let runViewExpr
 
             do! setPragmas connection viewExpr.Pragmas cancellationToken
 
-            let! attrsResult =
+            let emptyAttrsResult =
+                { Attributes = Map.empty
+                  AttributeTypes = Map.empty
+                  ColumnAttributes = Map.empty
+                  ArgumentAttributes = Map.empty }
+
+            let getAttrsResult attrsParameters =
                 task {
                     match getSingleRowQuery viewExpr with
-                    | None ->
-                        return
-                            { Attributes = Map.empty
-                              AttributeTypes = Map.empty
-                              ColumnAttributes = Map.empty
-                              ArgumentAttributes = Map.empty }
+                    | None -> return emptyAttrsResult
                     | Some(colTypes, query) ->
                         match!
-                            connection.ExecuteRowValuesQuery (prefix + string query) parameters cancellationToken
+                            connection.ExecuteRowValuesQuery (prefix + string query) attrsParameters cancellationToken
                         with
                         | None -> return failwith "Unexpected empty query result"
                         | Some row -> return parseAttributesResult colTypes row
                 }
 
-            let getColumnInfo (col: ExecutedColumnInfo) =
-                let attributeTypes =
+            let mergeResults attrsResult info rows =
+                let getColumnInfo (col: ExecutedColumnInfo) =
+                    let attributeTypes =
+                        match Map.tryFind col.Name attrsResult.ColumnAttributes with
+                        | None -> Map.empty
+                        | Some(attrTypes, attrs) -> attrTypes
+
+                    { col with
+                        AttributeTypes = attributeTypes }
+
+                let getColumnAttributes (col: ExecutedColumnInfo) =
                     match Map.tryFind col.Name attrsResult.ColumnAttributes with
                     | None -> Map.empty
-                    | Some(attrTypes, attrs) -> attrTypes
+                    | Some(attrTypes, attrs) -> attrs
 
-                { col with
-                    AttributeTypes = attributeTypes }
+                let mergedInfo =
+                    { info with
+                        ArgumentAttributeTypes = Map.map (fun name -> fst) attrsResult.ArgumentAttributes
+                        AttributeTypes = attrsResult.AttributeTypes
+                        Columns = Array.map getColumnInfo info.Columns }
 
-            let getColumnAttributes (col: ExecutedColumnInfo) =
-                match Map.tryFind col.Name attrsResult.ColumnAttributes with
-                | None -> Map.empty
-                | Some(attrTypes, attrs) -> attrs
+                let result =
+                    { Attributes = attrsResult.Attributes
+                      ColumnAttributes = Array.map getColumnAttributes info.Columns
+                      ArgumentAttributes = Map.map (fun name -> snd) attrsResult.ArgumentAttributes
+                      Rows = rows }
+
+                processFunc mergedInfo result
 
             let! ret =
-                connection.ExecuteQuery (prefix + viewExpr.Query.Expression.ToSQLString()) parameters cancellationToken
-                <| fun resultColumns rawRows ->
-                    parseResult viewExpr.MainRootEntity viewExpr.Domains viewExpr.Columns resultColumns rawRows
-                    <| fun info rows ->
-                        let mergedInfo =
+                match viewExpr.RequestLinesNumberPlaceholderId with
+                | None ->
+                    task {
+                        let! attrsResult = getAttrsResult parameters
+
+                        return!
+                            connection.ExecuteQuery
+                                (prefix + viewExpr.Query.Expression.ToSQLString())
+                                parameters
+                                cancellationToken
+                            <| fun resultColumns rawRows ->
+                                parseResult
+                                    viewExpr.MainRootEntity
+                                    viewExpr.Domains
+                                    viewExpr.Columns
+                                    resultColumns
+                                    rawRows
+                                <| fun info rows -> mergeResults attrsResult info rows
+                    }
+                | Some placeholderId ->
+                    task {
+                        let baseExpr =
+                            Option.defaultValue viewExpr.Query.Expression viewExpr.RequestLinesNumberBaseExpression
+
+                        let rowsQuery = getRequestLinesRowsQuery baseExpr viewExpr.Query.Expression
+
+                        let requestLinesColumnInfo =
+                            { Type = CTMeta(CMRowAttribute requestLinesRowAttributeName)
+                              Name = requestLinesRowColumnName
+                              Info = emptyColumnMetaInfo }
+                            : CompiledColumnInfo
+
+                        let queryColumns = Array.append [| requestLinesColumnInfo |] viewExpr.Columns
+
+                        let! (info, rowsArr) =
+                            connection.ExecuteQuery (prefix + rowsQuery) parameters cancellationToken
+                            <| fun resultColumns rawRows ->
+                                parseResult viewExpr.MainRootEntity viewExpr.Domains queryColumns resultColumns rawRows
+                                <| fun info rows ->
+                                    task {
+                                        let! rowsArr = rows.ToArrayAsync(cancellationToken)
+                                        return (info, rowsArr)
+                                    }
+
+                        let! totalRows =
+                            match rowsArr |> Array.tryHead with
+                            | Some row ->
+                                task {
+                                    return
+                                        row.Attributes
+                                        |> Map.tryFind requestLinesRowAttributeName
+                                        |> Option.map SQL.parseSmallIntValue
+                                        |> Option.defaultValue 0
+                                }
+                            | None ->
+                                task {
+                                    let countQuery = getTotalRowsCountQuery baseExpr
+
+                                    let! countRow =
+                                        connection.ExecuteRowValuesQuery
+                                            (prefix + countQuery)
+                                            parameters
+                                            cancellationToken
+
+                                    match countRow with
+                                    | None -> return failwith "Unexpected empty request_lines_number count result"
+                                    | Some values ->
+                                        match values |> Array.tryHead with
+                                        | None ->
+                                            return failwith "Unexpected empty request_lines_number count row columns"
+                                        | Some(_, _, value) -> return SQL.parseSmallIntValue value
+                                }
+
+                        let info =
                             { info with
-                                ArgumentAttributeTypes = Map.map (fun name -> fst) attrsResult.ArgumentAttributes
-                                AttributeTypes = attrsResult.AttributeTypes
-                                Columns = Array.map getColumnInfo info.Columns }
+                                RowAttributeTypes = Map.remove requestLinesRowAttributeName info.RowAttributeTypes }
 
-                        let result =
-                            { Attributes = attrsResult.Attributes
-                              ColumnAttributes = Array.map getColumnAttributes info.Columns
-                              ArgumentAttributes = Map.map (fun name -> snd) attrsResult.ArgumentAttributes
-                              Rows = rows }
+                        let rowsArr =
+                            rowsArr
+                            |> Array.map (fun row ->
+                                { row with
+                                    Attributes = row.Attributes |> Map.remove requestLinesRowAttributeName })
 
-                        processFunc mergedInfo result
+                        let attrsParameters = Map.add placeholderId (SQL.VInt totalRows) parameters
+                        let! attrsResult = getAttrsResult attrsParameters
+                        return! mergeResults attrsResult info (rowsArr.ToAsyncEnumerable())
+                    }
 
             do! unsetPragmas connection viewExpr.Pragmas cancellationToken
             return ret
@@ -560,6 +906,11 @@ let explainViewExpr
                     maybeArguments
 
             let parameters = prepareArguments viewExpr.Query.Arguments arguments
+
+            let parameters =
+                match viewExpr.RequestLinesNumberPlaceholderId with
+                | None -> parameters
+                | Some placeholderId -> Map.add placeholderId (SQL.VInt 0) parameters
 
             do! setPragmas connection viewExpr.Pragmas cancellationToken
 

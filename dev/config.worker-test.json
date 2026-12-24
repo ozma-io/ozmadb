@@ -1,0 +1,28 @@
+{
+  "kestrel": { "endpoints": { "http": { "url": "http://127.0.0.1:5099" } } },
+  "ozmaDB": {
+    "authAuthority": "https://127.0.0.1:1/unused",
+    "allowAutoMark": true,
+    "instancesSource": "static",
+    "instances": {
+      "broken": {
+        "host": "127.0.0.1",
+        "port": 1,
+        "username": "nobody",
+        "password": "nobody",
+        "database": "nobody"
+      }
+    },
+    "instance": {
+      "host": "localhost",
+      "port": 55439,
+      "username": "ozmadb_worker_test",
+      "password": "ozmadb_worker_test",
+      "database": "ozmadb_worker_test",
+      "disableSecurity": true,
+      "isTemplate": false
+    },
+    "outboxWorker": { "pollDelayMs": 100 },
+    "javaScript": { "http": { "enabled": true, "allowedHosts": ["127.0.0.1"] } }
+  }
+}

@@ -18,6 +18,9 @@ open OzmaDB.Attributes.Types
 open OzmaDB.Attributes.Merge
 open OzmaDB.Objects.Types
 
+module SQL = OzmaDB.SQL.AST
+module SQL = OzmaDB.SQL.Typecheck
+
 type UserViewResolveException(message: string, innerException: exn) =
     inherit UserException(message, innerException)
 
@@ -43,7 +46,8 @@ type private Phase1Resolver
         forceAllowBroken: bool,
         flags: ExprResolutionFlags,
         userViews: GeneratedUserViews,
-        findExistingView: FindExistingView
+        findExistingView: FindExistingView,
+        pgFunctions: SQL.PgFunctions
     ) =
     let getDefaultAttribute (fieldRef: ResolvedFieldRef) (name: AttributeName) : DefaultAttribute option =
         monad {
@@ -63,7 +67,8 @@ type private Phase1Resolver
         { Layout = layout
           HomeSchema = None
           GetDefaultAttribute = getDefaultAttribute
-          HasUserView = hasUserView }
+          HasUserView = hasUserView
+          PgFunctions = pgFunctions }
 
     let resolveUserView (homeSchema: SchemaName option) (uv: SourceUserView) : ResolvedUserView =
         let parsed =
@@ -127,16 +132,26 @@ type private Phase1Resolver
 
 let private uvResolutionFlags =
     { emptyExprResolutionFlags with
-        Privileged = true }
+        Privileged = true
+        AnyFunction = true }
 
 let resolveUserViews
     (layout: Layout)
     (defaultAttrs: MergedDefaultAttributes)
     (forceAllowBroken: bool)
     (userViews: GeneratedUserViews)
+    (pgFunctions: SQL.PgFunctions)
     : UserViews =
     let phase1 =
-        Phase1Resolver(layout, defaultAttrs, forceAllowBroken, uvResolutionFlags, userViews, emptyFindExistingView)
+        Phase1Resolver(
+            layout,
+            defaultAttrs,
+            forceAllowBroken,
+            uvResolutionFlags,
+            userViews,
+            emptyFindExistingView,
+            pgFunctions
+        )
 
     phase1.ResolveUserViews()
 
@@ -145,6 +160,7 @@ let resolveAnonymousUserView
     (isPrivileged: bool)
     (defaultAttrs: MergedDefaultAttributes)
     (findExistingView: FindExistingView)
+    (pgFunctions: SQL.PgFunctions)
     (homeSchema: SchemaName option)
     (q: string)
     : ResolvedUserView =
@@ -154,9 +170,11 @@ let resolveAnonymousUserView
             defaultAttrs,
             false,
             { emptyExprResolutionFlags with
-                Privileged = isPrivileged },
+                Privileged = isPrivileged
+                AnyFunction = isPrivileged },
             emptyGeneratedUserViews,
-            findExistingView
+            findExistingView,
+            pgFunctions
         )
 
     phase1.ResolveUserView homeSchema { Query = q; AllowBroken = false }

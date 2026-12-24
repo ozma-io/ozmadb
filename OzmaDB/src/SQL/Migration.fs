@@ -154,14 +154,19 @@ let private normalizeLocalExpr: ValueExpr -> ValueExpr =
         | VENotIn(e, vals) -> normalizeIn VEAll (traverse e) BONotEq (Array.map traverse vals)
         | VEAny(e, op, arr) -> VEAny(traverse e, op, traverse arr)
         | VEAll(e, op, arr) -> VEAll(traverse e, op, traverse arr)
+        | VEArrayIndex(arr, idx) -> VEArrayIndex(traverse arr, traverse idx)
+        | VEBetween(e, lo, hi) -> VEBetween(traverse e, traverse lo, traverse hi)
+        | VENotBetween(e, lo, hi) -> VENotBetween(traverse e, traverse lo, traverse hi)
         | VEInQuery(e, query) -> failwithf "Invalid subquery in local expression: %O" query
         | VENotInQuery(e, query) -> failwithf "Invalid subquery in local expression: %O" query
         | VEFunc(name, args) -> VEFunc(name, Array.map traverse args)
+        | VEWindowFunc(name, args, _) -> failwithf "Invalid window function in local expression: %O" name
         | VESpecialFunc(name, args) -> VESpecialFunc(name, Array.map traverse args)
-        | VEAggFunc(name, args) -> failwithf "Invalid aggregate function in local expression: %O" name
+        | VEAggFunc(name, args, _) -> failwithf "Invalid aggregate function in local expression: %O" name
         | VECase(es, els) ->
             VECase(Array.map (fun (cond, e) -> (traverse cond, traverse e)) es, Option.map traverse els)
         | VEArray vals -> VEArray(Array.map traverse vals)
+        | VEExists query -> failwithf "Invalid EXISTS subquery in local expression: %O" query
         | VESubquery query -> failwithf "Invalid subquery in local expression: %O" query
 
     traverse

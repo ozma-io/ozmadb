@@ -561,6 +561,7 @@ type private ConstraintUseNewConverter(constrEntityRef: ResolvedEntityRef) =
         let currWhere = addEntityChecks entitiesMap currWhere
 
         { Columns = Array.map useNewInSelectedColumn query.Columns
+          Distinct = query.Distinct
           From = from
           Where = Option.unionWith (curry SQL.VEAnd) currWhere extraWhere
           GroupBy = Array.map useNewInValueExpr query.GroupBy
@@ -607,14 +608,14 @@ type private ConstraintUseNewConverter(constrEntityRef: ResolvedEntityRef) =
             match (ma, mb) with
             | (None, None) -> failwithf "Impossible JOIN of two constrained entities: %O" expr
             | (Some other, None)
-            | (None, Some other) -> (Some <| useNewInValueExpr join.Condition, name, Some other)
+            | (None, Some other) -> (Option.map useNewInValueExpr join.Condition, name, Some other)
             | (Some a, Some b) ->
                 let ret =
                     SQL.FJoin
                         { Type = join.Type
                           A = a
                           B = b
-                          Condition = useNewInValueExpr join.Condition }
+                          Condition = Option.map useNewInValueExpr join.Condition }
 
                 (valExpr, name, Some ret)
 
@@ -916,7 +917,7 @@ let private compileAggregateCheckConstraintCheck
     : SQL.SelectExpr =
     let entity = layout.FindEntity constrRef.Entity |> Option.get
     let fixedCheck = replaceEntityRefInExpr (Some <| relaxEntityRef entity.Root) check
-    let aggExpr = FEAggFunc(OzmaQLName "bool_and", AEAll [| fixedCheck |])
+    let aggExpr = FEAggFunc(OzmaQLName "bool_and", AEAll([| fixedCheck |], [||]), None)
 
     let result = queryColumnResult aggExpr
     let myFromEntity = fromEntity <| relaxEntityRef entity.Root
@@ -1350,11 +1351,12 @@ let private compileReferenceOfTypeCheck
                 { Type = SQL.JoinType.Left
                   A = SQL.FTable fTableA
                   B = SQL.FTable fTableB
-                  Condition = joinExpr }
+                  Condition = Some joinExpr }
 
         let singleSelect =
             { SQL.emptySingleSelectExpr with
-                Columns = [| SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "bool_and", SQL.AEAll [| checkExpr |])) |]
+                Columns =
+                    [| SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "bool_and", SQL.AEAll([| checkExpr |], [||]), None)) |]
                 From = Some join }
 
         Some <| SQL.selectExpr (SQL.SSelect singleSelect)

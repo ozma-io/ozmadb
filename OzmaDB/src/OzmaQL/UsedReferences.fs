@@ -145,6 +145,7 @@ type private UsedReferencesBuilder(layout: ILayoutBits) =
     and buildForTableExpr: ResolvedTableExpr -> unit =
         function
         | TESelect subsel -> buildForSelectExpr subsel
+        | TETableFunc(name, args) -> Array.iter (ignore << buildForFieldExpr) args
         | TEDomain(dom, flags) ->
             if flags.AsRoot then
                 hasRestrictedEntities <- true
@@ -166,7 +167,7 @@ type private UsedReferencesBuilder(layout: ILayoutBits) =
         | FJoin join ->
             buildForFromExpr join.A
             buildForFromExpr join.B
-            ignore <| buildForFieldExpr join.Condition
+            Option.iter (fun cond -> ignore <| buildForFieldExpr cond) join.Condition
 
     and buildForValuesValue: ResolvedValuesValue -> unit =
         function

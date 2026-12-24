@@ -25,6 +25,9 @@ type private TriggersUpdater(db: SystemContext, allSchemas: Schema seq) as this 
         existingTrigger.OnInsert <- trigger.OnInsert
         existingTrigger.OnUpdateFields <- Array.map (fun x -> x.ToString()) trigger.OnUpdateFields
         existingTrigger.OnDelete <- trigger.OnDelete
+        existingTrigger.OnTimeFields <- Array.map (fun x -> x.ToString()) trigger.OnTimeFields
+        existingTrigger.OnTimeOffsetValue <- trigger.OnTimeOffsetValue
+        existingTrigger.OnTimeOffsetUnit <- trigger.OnTimeOffsetUnit.ToString()
         existingTrigger.Procedure <- trigger.Procedure
 
     let updateTriggersDatabase (schema: SourceTriggersDatabase) (existingSchema: Schema) : unit =
@@ -81,23 +84,42 @@ let updateTriggers
     (triggers: SourceTriggers)
     (cancellationToken: CancellationToken)
     : Task<UpdateResult> =
-    genericSystemUpdate db cancellationToken
-    <| fun () ->
-        task {
-            let currentSchemas = db.GetTriggersObjects()
+    task {
+        let! result =
+            genericSystemUpdate db cancellationToken
+            <| fun () ->
+                task {
+                    let currentSchemas = db.GetTriggersObjects()
 
-            let! allSchemas = currentSchemas.AsTracking().ToListAsync(cancellationToken)
-            // We don't touch in any way schemas not in layout.
-            let schemasMap =
-                allSchemas
-                |> Seq.map (fun schema -> (OzmaQLName schema.Name, schema))
-                |> Seq.filter (fun (name, schema) -> Map.containsKey name triggers.Schemas)
-                |> Map.ofSeq
+                    let! allSchemas = currentSchemas.AsTracking().ToListAsync(cancellationToken)
+                    // We don't touch in any way schemas not in layout.
+                    let schemasMap =
+                        allSchemas
+                        |> Seq.map (fun schema -> (OzmaQLName schema.Name, schema))
+                        |> Seq.filter (fun (name, schema) -> Map.containsKey name triggers.Schemas)
+                        |> Map.ofSeq
 
-            let updater = TriggersUpdater(db, allSchemas)
-            ignore <| updater.UpdateSchemas triggers.Schemas schemasMap
-            return updater
-        }
+                    let updater = TriggersUpdater(db, allSchemas)
+                    ignore <| updater.UpdateSchemas triggers.Schemas schemasMap
+                    return updater
+                }
+
+        // Remove tasks for triggers that no longer exist.
+        // All four names are non-null. Comparing pairs avoids a correlated delete
+        // that PGRust cannot execute during a cold rebuild.
+        let cleanupSql =
+            """
+delete from public.time_trigger_tasks ttt
+where (ttt.trigger_schema, ttt.trigger_name) not in (
+    select s.name, t.name
+    from public.triggers t
+    join public.schemas s on t.schema_id = s.id
+)
+"""
+
+        let! _ = db.Database.ExecuteSqlRawAsync(cleanupSql, Seq.empty<obj>, cancellationToken)
+        return result
+    }
 
 let private findBrokenTriggersEntity
     (schemaName: SchemaName)
