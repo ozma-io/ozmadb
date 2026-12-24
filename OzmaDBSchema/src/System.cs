@@ -223,6 +223,7 @@ namespace OzmaDBSchema.System
                 .Include(sch => sch.Roles!).ThenInclude(role => role.DeniedUserViews!).ThenInclude(d => d.UserView!).ThenInclude(uv => uv.Schema)
                 .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedActions!).ThenInclude(a => a.Action!).ThenInclude(act => act.Schema)
                 .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedTriggers!).ThenInclude(t => t.Trigger!).ThenInclude(trg => trg.Schema)
+                .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedTriggers!).ThenInclude(t => t.Trigger!).ThenInclude(trg => trg.TriggerEntity!).ThenInclude(ent => ent.Schema)
                 .Include(sch => sch.Actions)
                 .Include(sch => sch.Triggers!).ThenInclude(trg => trg.TriggerEntity!).ThenInclude(ent => ent.Schema);
         }

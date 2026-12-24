@@ -2,6 +2,7 @@ module OzmaDB.Permissions.Source
 
 open OzmaDB.OzmaUtils
 open OzmaDB.OzmaQL.AST
+open OzmaDB.Triggers.Types
 
 type ResolvedRoleRef = ResolvedEntityRef
 
@@ -42,7 +43,7 @@ type SourcePrivilegedActionRef =
 type SourcePrivilegedTriggerRef =
     | SPTAll
     | SPTSchema of SchemaName
-    | SPTTrigger of ResolvedEntityRef
+    | SPTTrigger of TriggerRef
 
 type SourceRole =
     { Parents: Set<ResolvedRoleRef>
