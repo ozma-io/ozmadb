@@ -96,6 +96,7 @@
     <Compile Include="src/Layout/Meta.fs" />
     <Compile Include="src/Layout/Correlate.fs" />
     <Compile Include="src/Layout/Integrity.fs" />
+    <Compile Include="src/Triggers/TimeSQL.fs" />
     <Compile Include="src/Layout/Domain.fs" />
 
     <Compile Include="src/Attributes/Resolve.fs" />

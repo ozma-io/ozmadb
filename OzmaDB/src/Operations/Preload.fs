@@ -50,6 +50,9 @@ open OzmaDB.Triggers.Types
 open OzmaDB.Triggers.Source
 open OzmaDB.Triggers.Update
 open OzmaDB.Triggers.Run
+open OzmaDB.Triggers.Schema
+open OzmaDB.Triggers.Merge
+open OzmaDB.Triggers.TimeSQL
 open OzmaDB.UserViews.Types
 open OzmaDB.UserViews.DryRun
 open OzmaDB.UserViews.Update
@@ -792,7 +795,19 @@ let initialMigratePreload
         let userLayout =
             filterLayout (fun name -> not <| Map.containsKey name preloadLayout.Schemas) layout
 
-        let (_, newUserMeta) = buildFullLayoutMeta layout userLayout
+        let! sourceTriggers = buildSchemaTriggers conn.System None cancellationToken
+
+        let mergedTriggers =
+            resolveTriggers layout true sourceTriggers |> mergeTriggers layout
+
+        for ref in unsupportedTimeTriggers layout userLayout mergedTriggers do
+            logger.LogWarning("Time triggers are not supported for system entities: {entity}", ref)
+
+        let (_, newLayoutMeta) = buildFullLayoutMeta layout userLayout
+
+        let newUserMeta =
+            buildTimeTriggersMeta layout userLayout mergedTriggers
+            |> SQL.unionDatabaseMeta newLayoutMeta
 
         let currentUserMeta =
             { filterUserMeta preload currentMeta with
@@ -800,6 +815,8 @@ let initialMigratePreload
 
         let userMigration = planMigration currentUserMeta newUserMeta
         let! _ = migrateDatabase conn.Connection.Query userMigration cancellationToken
+
+        do! syncTimeTriggerTasks conn.Connection.Query layout userLayout mergedTriggers userMigration cancellationToken
 
         // Second migration shouldn't produce any changes.
         let sanityCheck () =

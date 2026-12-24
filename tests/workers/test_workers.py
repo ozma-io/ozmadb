@@ -43,6 +43,10 @@ def update(client, name, id, /, **fields):
     transaction(client, {"type": "update", "entity": {"schema": SCHEMA, "name": name}, "id": id, "fields": fields})
 
 
+def run_command(client, command):
+    transaction(client, {"type": "command", "command": command, "arguments": {}})
+
+
 def run_action(client, name, /, **args):
     return client.post(f"/actions/{SCHEMA}/{name}/run", json=args)
 
@@ -93,8 +97,8 @@ def client():
 
     schema_id = insert(client, "public", "schemas", name=SCHEMA)
 
-    def entity(name, /, **columns):
-        id = insert(client, "public", "entities", schema_id=schema_id, name=name)
+    def entity(name, /, parent_id=None, **columns):
+        id = insert(client, "public", "entities", schema_id=schema_id, name=name, parent_id=parent_id)
         for column, type in columns.items():
             insert(client, "public", "column_fields", entity_id=id, name=column, type=type, is_nullable=True)
         return id
@@ -105,6 +109,9 @@ def client():
 
     events_id = entity("events", start_at="datetime", end_at="datetime", title="string")
     entity("log", field="string")
+    entity("owners", name="string")
+    tasks_id = entity("tasks", due="datetime", owner=f"reference({SCHEMA}.owners) on delete cascade")
+    entity("sub_tasks", parent_id=tasks_id, note="string")
     entity("counter", value="int")
     secrets_id = entity("secrets", name="string", owner="string")
 
@@ -120,6 +127,20 @@ def client():
         procedure=f"""export default async function handler(event) {{
     await OzmaDB.insertEntry({{ schema: '{SCHEMA}', name: 'log' }}, {{ field: JSON.stringify(event) }});
 }}""",
+    )
+
+    insert(
+        client,
+        "public",
+        "triggers",
+        schema_id=schema_id,
+        trigger_entity_id=tasks_id,
+        name="on_due",
+        time="AFTER",
+        on_time_fields=["due"],
+        on_time_offset_value=1,
+        on_time_offset_unit="HOURS",
+        procedure="export default async function handler(event) {}",
     )
 
     entity_ref = f"{{ schema: '{SCHEMA}', name: 'counter' }}"
@@ -205,6 +226,93 @@ def test_updating_one_time_field_does_not_refire_another(client):
 
     transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "events"}, "id": id})
     assert queue_rows(tasks) == []
+
+
+def task_queue(kind="tasks"):
+    """Row id, event entity and minutes left for every task."""
+    table = {"tasks": "time_trigger_tasks", "fired": "time_trigger_fired_rows"}[kind]
+    return queue_rows(
+        f"select row_id, event_entity_name, round(extract(epoch from due_at - now()) / 60)::int"
+        f" from public.{table} where root_entity_name = 'tasks' order by row_id"
+    )
+
+
+@pytest.fixture
+def clean_tasks(client):
+    run_command(client, f"delete from {SCHEMA}.tasks")
+    assert task_queue() == []
+
+
+def test_commands_schedule_time_triggers(client, clean_tasks):
+    run_command(client, f"insert into {SCHEMA}.tasks (due) values ('{instant(180)}'::datetime), (null)")
+    run_command(client, f"insert into {SCHEMA}.sub_tasks (due, note) values ('{instant(240)}'::datetime, 'a')")
+    (first, second) = task_queue()
+    assert first[1:] == ["tasks", 120]
+    assert second[1:] == ["sub_tasks", 180]
+
+    run_command(client, f"update {SCHEMA}.tasks set due = '{instant(360)}'::datetime where id = {first[0]}")
+    assert task_queue() == [[first[0], "tasks", 300], second]
+
+    # Other changes don't touch the queue.
+    ids = queue_rows("select id from public.time_trigger_tasks order by id")
+    run_command(client, f"update {SCHEMA}.sub_tasks set note = 'b'")
+    assert queue_rows("select id from public.time_trigger_tasks order by id") == ids
+
+    run_command(client, f"update {SCHEMA}.tasks set due = null where id = {first[0]}")
+    assert task_queue() == [second]
+    run_command(client, f"delete from {SCHEMA}.tasks")
+    assert task_queue() == []
+
+
+def test_cascade_deletes_remove_tasks(client, clean_tasks):
+    owner = insert(client, SCHEMA, "owners", name="a")
+    insert(client, SCHEMA, "tasks", owner=owner, due=instant(180))
+    insert(client, SCHEMA, "sub_tasks", owner=owner, due=instant(-180))
+    assert len(task_queue()) >= 1
+    wait_for(lambda: len(task_queue("fired")) == 1)
+
+    run_command(client, f"delete from {SCHEMA}.owners where id = {owner}")
+    assert task_queue() == []
+    assert task_queue("fired") == []
+
+
+def test_same_value_does_not_refire(client, clean_tasks):
+    due = instant(-180)
+    id = insert(client, SCHEMA, "tasks", due=due)
+    wait_for(lambda: len(task_queue("fired")) == 1)
+    update(client, "tasks", id, due=due)
+    assert task_queue() == []
+
+
+def test_rolled_back_changes_are_not_scheduled(client, clean_tasks):
+    failing = [
+        {"type": "insert", "entity": {"schema": SCHEMA, "name": "tasks"}, "fields": {"due": instant(180)}},
+        {"type": "insert", "entity": {"schema": SCHEMA, "name": "no_such_entity"}, "fields": {}},
+    ]
+    assert client.post("/transaction/", json={"operations": failing}).status_code != 200
+    assert task_queue() == []
+
+
+def test_changing_a_trigger_updates_the_queue(client, clean_tasks):
+    future = insert(client, SCHEMA, "tasks", due=instant(300))
+    fired = insert(client, SCHEMA, "tasks", due=instant(-300))
+    wait_for(lambda: len(task_queue("fired")) == 1)
+    (trigger,) = rows(client, "select id from public.triggers where name = 'on_due'")
+    entity = {"schema": "public", "name": "triggers"}
+
+    def change(**fields):
+        transaction(client, {"type": "update", "entity": entity, "id": trigger[0], "fields": fields})
+
+    change(on_time_offset_value=2)
+    assert task_queue() == [[future, "tasks", 180]]
+
+    # Without the trigger nothing is scheduled. When it is back, only future rows are.
+    change(on_time_fields=[])
+    assert task_queue() == []
+    past = insert(client, SCHEMA, "tasks", due=instant(-60))
+    change(on_time_fields=["due"], on_time_offset_value=1)
+    assert task_queue() == [[future, "tasks", 240]]
+    assert fired != past
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])

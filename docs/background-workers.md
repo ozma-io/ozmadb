@@ -4,14 +4,15 @@ OzmaDB runs time triggers, action schedules and the HTTP outbox in background wo
 
 ## Time triggers
 
-A trigger with `on_time_fields` gets a task for every row with a value in one of these fields. Tasks are updated when a row is inserted, updated or deleted through the API, including `OzmaDB.insertEntry` and similar JavaScript calls.
+A trigger with `on_time_fields` gets a task for every row with a value in one of these fields. The queue is maintained by SQL triggers on the table, so it follows every change in the same transaction: the entries API, commands, `ON DELETE CASCADE` and plain SQL. A changed time schedules the trigger again, even if it has already run. Saving the same value does nothing.
 
-Tasks are **not** updated by:
+The SQL triggers are created and updated by migrations. When time triggers are added or changed, the queue is updated for existing rows:
 
-- OzmaQL commands (`INSERT`, `UPDATE` and `DELETE` run through the commands API or `OzmaDB.runCommand`);
-- rows deleted by `ON DELETE CASCADE`.
+- rows with a time in the future are scheduled;
+- rows with a time in the past are skipped, so a new trigger does not run for the whole history;
+- triggers that have already run for a row do not run again.
 
-Use the entries API to change rows with time triggers. A trigger must also be ready to run for a row that was deleted by a cascade.
+Time triggers are not supported for system entities, such as those in the `public` schema. OzmaDB logs a warning about them.
 
 A trigger or a scheduled action is cancelled after `OzmaDB:TimeTriggersWorker:MaxRunTime` (`00:10:00` by default). If OzmaDB is killed in the middle of a job, the job is started again a minute after this time has passed.
 

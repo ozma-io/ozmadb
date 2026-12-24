@@ -41,6 +41,7 @@ open OzmaDB.Triggers.Run
 open OzmaDB.Triggers.Schema
 open OzmaDB.Triggers.Resolve
 open OzmaDB.Triggers.Merge
+open OzmaDB.Triggers.TimeSQL
 open OzmaDB.Modules.Load
 open OzmaDB.Modules.Schema
 open OzmaDB.Modules.Resolve
@@ -1365,9 +1366,30 @@ for insert into
                                     e
                                 )
 
+                        let! sourceTriggers = buildSchemaTriggers transaction.System None cancellationToken
+
+                        if not <| preloadTriggersAreUnchanged sourceTriggers preload then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded triggers"))
+
+                        let triggers =
+                            try
+                                resolveTriggers layout allowBroken sourceTriggers
+                            with :? ResolveTriggersException as e ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve triggers: " + fullUserMessage e), e)
+
+                        let mergedTriggers = mergeTriggers layout triggers
+                        let userLayout = filterUserLayout layout
+
+                        for ref in unsupportedTimeTriggers layout userLayout mergedTriggers do
+                            logger.LogWarning("Time triggers are not supported for system entities: {entity}", ref)
+
                         // Actually migrate.
-                        let (newAssertions, wantedLayoutMeta) =
-                            buildFullLayoutMeta layout (filterUserLayout layout)
+                        let (newAssertions, layoutMeta) = buildFullLayoutMeta layout userLayout
+
+                        let wantedLayoutMeta =
+                            buildTimeTriggersMeta layout userLayout mergedTriggers
+                            |> SQL.unionDatabaseMeta layoutMeta
 
                         let! protectedFunctions =
                             try
@@ -1386,6 +1408,15 @@ for insert into
                         if executeDDL then
                             try
                                 do! migrateDatabase transaction.Connection.Query migration cancellationToken
+
+                                do!
+                                    syncTimeTriggerTasks
+                                        transaction.Connection.Query
+                                        layout
+                                        userLayout
+                                        mergedTriggers
+                                        migration
+                                        cancellationToken
                             with :? QueryExecutionException as e ->
                                 raise
                                 <| ContextException(
@@ -1468,26 +1499,12 @@ for insert into
                         if markBroken then
                             do! checkBrokenActions logger true preload transaction preparedActions cancellationToken
 
-                        let! sourceTriggers = buildSchemaTriggers transaction.System None cancellationToken
-
-                        if not <| preloadTriggersAreUnchanged sourceTriggers preload then
-                            raise <| ContextException(GEMigration("Cannot modify preloaded triggers"))
-
-                        let triggers =
-                            try
-                                resolveTriggers layout allowBroken sourceTriggers
-                            with :? ResolveTriggersException as e ->
-                                raise
-                                <| ContextException(GEMigration("Failed to resolve triggers: " + fullUserMessage e), e)
-
                         let preparedTriggers =
                             try
                                 prepareTriggers jsEngine allowBroken triggers cancellationToken
                             with :? TriggerRunException as e ->
                                 raise
                                 <| ContextException(GEMigration("Failed to resolve triggers: " + fullUserMessage e), e)
-
-                        let mergedTriggers = mergeTriggers layout triggers
 
                         if markBroken then
                             do! checkBrokenTriggers logger true preload transaction preparedTriggers cancellationToken
