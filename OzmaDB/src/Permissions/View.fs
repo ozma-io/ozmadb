@@ -315,6 +315,7 @@ type private PermissionsApplier
 
     member this.ApplyToSelectExpr expr = applyToSelectExpr expr
     member this.ApplyToValueExpr expr = applyToValueExpr expr
+    member this.ApplyToCommonTableExprs ctes = applyToCommonTableExprs ctes
     member this.ApplyToInsertExpr expr = applyToInsertExpr expr
     member this.ApplyToUpdateExpr expr = applyToUpdateExpr expr
     member this.ApplyToDeleteExpr expr = applyToDeleteExpr expr
@@ -359,6 +360,7 @@ let applyRoleViewExpr
 
     let singleRowQuery =
         { view.SingleRowQuery with
+            CTEs = Option.map applier.ApplyToCommonTableExprs view.SingleRowQuery.CTEs
             SingleRowColumns = Array.map mapSingleRowColumn view.SingleRowQuery.SingleRowColumns }
 
     let newQuery =

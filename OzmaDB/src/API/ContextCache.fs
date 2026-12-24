@@ -68,14 +68,27 @@ open OzmaDB.Operations.Command
 open OzmaDB.API.Types
 open OzmaDB.API.JavaScript
 
-let private loadPgCatalogFunctions
+let private loadPgFunctions
     (transaction: DatabaseTransaction)
     (cancellationToken: CancellationToken)
-    : Task<Map<SQL.SQLName, SQL.FunctionSignaturesMap>> =
+    : Task<SQL.PgFunctions> =
     task {
         use pg = createPgCatalogContext transaction
         let! procs = pg.GetPgCatalogFunctions(cancellationToken)
-        return SQL.buildPgCatalogFunctions procs
+        let! safeFunctions = pg.GetSafePgCatalogFunctionNames(cancellationToken)
+
+        let! userFunctions =
+            transaction.System.UserFunctions
+                .Where(fun func -> func.Enabled)
+                .Select(fun func -> func.Name)
+                .ToListAsync(cancellationToken)
+
+        let functions: SQL.PgFunctions =
+            { Signatures = SQL.buildPgCatalogFunctions procs
+              // User functions are registered by an administrator to be called from queries.
+              Unprivileged = Seq.append safeFunctions userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
+
+        return functions
     }
 
 type ContextException(details: GenericErrorInfo, innerException: exn) =
@@ -119,7 +132,7 @@ type private CachedContext =
       TriggerScripts: RuntimeLocal<PreparedTriggers>
       SystemViews: SourceUserViews
       UserMeta: SQL.DatabaseMeta
-      PgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap> }
+      PgFunctions: SQL.PgFunctions }
 
 [<NoEquality; NoComparison>]
 type private CachedState =
@@ -491,7 +504,7 @@ for insert into
         : Task<CachedState> =
         task {
             let runtime = jsRuntimes.Get()
-            let! pgFunctions = loadPgCatalogFunctions transaction cancellationToken
+            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
             try
                 let! (currentVersion,
@@ -783,7 +796,7 @@ for insert into
 
                         let mergedAttrs = mergeDefaultAttributes layout defaultAttrs
 
-                        let! pgFunctions = loadPgCatalogFunctions transaction cancellationToken
+                        let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                         let userViews =
                             resolveUserViews layout mergedAttrs false (passthruGeneratedUserViews sourceUvs) pgFunctions
@@ -822,7 +835,7 @@ for insert into
                     let! sourceActions = buildSchemaActions transaction.System None cancellationToken
                     let! sourcePermissions = buildSchemaPermissions transaction.System None cancellationToken
                     let! userMeta = buildUserDatabaseMeta transaction preload cancellationToken
-                    let! pgFunctions = loadPgCatalogFunctions transaction cancellationToken
+                    let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                     let! _ = transaction.Commit cancellationToken
 
@@ -1289,7 +1302,7 @@ for insert into
                             if forceAllowBroken then
                                 do! checkBrokenAttributes logger true preload transaction defaultAttrs cancellationToken
 
-                            let! pgFunctions = loadPgCatalogFunctions transaction cancellationToken
+                            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                             let userViews =
                                 try
@@ -1362,7 +1375,7 @@ for insert into
                                         cancellationToken
                                     )
 
-                            let! pgFunctions = loadPgCatalogFunctions transaction cancellationToken
+                            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                             try
                                 let! _ = transaction.Commit(cancellationToken)
