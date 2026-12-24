@@ -157,6 +157,7 @@ type private PermissionsApplier
             | _ -> failwith "SELECT annotation is required"
 
         { Columns = Array.map applyToSelectedColumn query.Columns
+          Distinct = query.Distinct
           From = from
           Where = where
           GroupBy = Array.map applyToValueExpr query.GroupBy
@@ -216,7 +217,7 @@ type private PermissionsApplier
                 { Type = join.Type
                   A = applyToFromExpr join.A
                   B = applyToFromExpr join.B
-                  Condition = applyToValueExpr join.Condition }
+                  Condition = Option.map applyToValueExpr join.Condition }
 
     and applyToInsertValue =
         function
@@ -314,6 +315,7 @@ type private PermissionsApplier
 
     member this.ApplyToSelectExpr expr = applyToSelectExpr expr
     member this.ApplyToValueExpr expr = applyToValueExpr expr
+    member this.ApplyToCommonTableExprs ctes = applyToCommonTableExprs ctes
     member this.ApplyToInsertExpr expr = applyToInsertExpr expr
     member this.ApplyToUpdateExpr expr = applyToUpdateExpr expr
     member this.ApplyToDeleteExpr expr = applyToDeleteExpr expr
@@ -358,6 +360,7 @@ let applyRoleViewExpr
 
     let singleRowQuery =
         { view.SingleRowQuery with
+            CTEs = Option.map applier.ApplyToCommonTableExprs view.SingleRowQuery.CTEs
             SingleRowColumns = Array.map mapSingleRowColumn view.SingleRowQuery.SingleRowColumns }
 
     let newQuery =

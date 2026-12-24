@@ -32,11 +32,11 @@ type ActionsAPI(api: IOzmaDBAPI) =
                                     return Ok { Result = res }
                                 }
                     with :? ActionRunException as e when e.IsUserException ->
-                        logger.LogError(e, "Exception in action {action}", ref)
+                        logger.LogError(e, "Exception in action {action}", req.Action)
                         return Error(AEException(fullUserMessage e, e.UserData))
                 | Some(Error e) ->
-                    logger.LogError(e, "Requested action {action} is broken", ref)
-                    let msg = sprintf "Requested action %O is broken: %s" ref (fullUserMessage e)
+                    logger.LogError(e, "Requested action {action} is broken", req.Action)
+                    let msg = sprintf "Requested action %O is broken: %s" req.Action (fullUserMessage e)
                     return Error <| AEOther msg
             }
 
