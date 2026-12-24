@@ -713,7 +713,8 @@ let private parseRelatedExpr (rawExpr: string) =
 
 let private relatedResolutionFlags =
     { emptyExprResolutionFlags with
-        Privileged = true }
+        Privileged = true
+        AnyFunction = true }
 
 //
 // PHASE 2: Building computed fields, sub entity parse expressions and other stuff.

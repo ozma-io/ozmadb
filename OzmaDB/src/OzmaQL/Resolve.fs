@@ -1553,10 +1553,14 @@ let private subExprSelectFlags =
 
 type ExprResolutionFlags =
     { Privileged: bool
+      // Allow calling any database function. Must only be set for expressions written by an administrator:
+      // functions like `schema_to_xml` read tables without checking permissions.
+      AnyFunction: bool
       AllowInternalNames: bool }
 
 let emptyExprResolutionFlags =
     { Privileged = false
+      AnyFunction = false
       AllowInternalNames = false }
 
 type private FromExprInfo =
@@ -1635,7 +1639,7 @@ type ResolveCallbacks =
       HomeSchema: SchemaName option
       GetDefaultAttribute: GetDefaultAttribute
       HasUserView: HasUserView
-      PgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap> }
+      PgFunctions: SQL.PgFunctions }
 
 let emptyGetDefaultAttribute (fieldRef: ResolvedFieldRef) (name: AttributeName) : DefaultAttribute option = None
 let emptyHasUserView (ref: ResolvedUserViewRef) = false
@@ -1645,7 +1649,7 @@ let resolveCallbacks (layout: ILayoutBits) : ResolveCallbacks =
       HomeSchema = None
       GetDefaultAttribute = emptyGetDefaultAttribute
       HasUserView = emptyHasUserView
-      PgFunctions = Map.empty }
+      PgFunctions = SQL.emptyPgFunctions }
 
 let private boundValueToDomain: BoundValue -> BoundValue =
     function
@@ -2207,6 +2211,34 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
         | FUserViewRefArray vals -> FUserViewRefArray(Array.map resolveUserViewRef vals)
         | v -> v
 
+    // Compiled to SQL syntax or to a function with another name, so they are missing from `sqlKnownFunctions`.
+    let syntaxFunctions =
+        Set.ofList
+            [ OzmaQLName "coalesce"
+              OzmaQLName "nullif"
+              OzmaQLName "least"
+              OzmaQLName "greatest"
+              OzmaQLName "trim" ]
+
+    let checkFunctionAllowed (name: FunctionName) =
+        let sqlName = SQL.SQLName <| string name
+
+        let isUnprivileged =
+            name = requestLinesNumberFunction
+            || name = currentThemeFunction
+            || name = nowFunction
+            || Set.contains name syntaxFunctions
+            || Map.containsKey name allowedTableFunctions
+            || Map.containsKey name allowedAggregateFunctions
+            || Map.containsKey sqlName SQL.sqlKnownFunctions
+            || Set.contains sqlName pgFunctions.Unprivileged
+
+        if not isUnprivileged then
+            if not resolveFlags.AnyFunction then
+                raisef QueryResolveException "Function %O is not allowed in non-privileged queries" name
+
+            isPrivileged <- true
+
     let rec tryInferResolvedFieldExprType (expr: ResolvedFieldExpr) : ResolvedFieldType option =
         match expr with
         | FEValue value -> fieldValueType value
@@ -2238,7 +2270,7 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                     | None -> None
                     | Some(_, ret) -> Some <| decompileFieldType ret
                 | None ->
-                    match Map.tryFind sqlName pgFunctions with
+                    match Map.tryFind sqlName pgFunctions.Signatures with
                     | Some overloads ->
                         match SQL.findFunctionOverloads overloads sqlArgs with
                         | None -> None
@@ -2933,6 +2965,7 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 let newObj = Map.map (fun name -> traverse outerTypeCtxs >> snd) obj
                 (emptyCondTypeContexts, FEJsonObject newObj)
             | FEFunc(name, args) ->
+                checkFunctionAllowed name
                 let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
 
                 if name = currentThemeFunction || name = nowFunction then
@@ -2944,6 +2977,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
                 (emptyCondTypeContexts, FEFunc(name, newArgs))
             | FEWindowFunc(name, args, window) ->
+                checkFunctionAllowed name
+
                 exprInfo <-
                     { exprInfo with
                         Flags =
@@ -3457,6 +3492,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                     let fromInfo = unionFromExprInfo fromInfo myFromInfo
                     (fromInfo, TESelect newQ)
                 | TETableFunc(funcName, args) ->
+                    checkFunctionAllowed funcName
+
                     let sqlFuncName = SQL.SQLName <| string funcName
 
                     let mutable argsInfo = emptySubqueryExprInfo

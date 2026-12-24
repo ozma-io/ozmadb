@@ -103,7 +103,8 @@ let resolveCommand (layout: Layout) (isPrivileged: bool) (rawCommand: string) : 
             resolveCommandExpr
                 callbacks
                 { emptyExprResolutionFlags with
-                    Privileged = isPrivileged }
+                    Privileged = isPrivileged
+                    AnyFunction = isPrivileged }
                 parsed
         with :? QueryResolveException as e when e.IsUserException ->
             raise <| CommandException(CERequest(fullUserMessage e), e)

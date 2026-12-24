@@ -157,7 +157,13 @@ type private RoleResolver
         let (exprInfo, expr) =
             try
                 // TODO: allow to specify `__self` as home schema.
-                resolveSingleFieldExpr defaultCallbacks OrderedMap.empty emptyExprResolutionFlags entityInfo whereExpr
+                resolveSingleFieldExpr
+                    defaultCallbacks
+                    OrderedMap.empty
+                    { emptyExprResolutionFlags with
+                        AnyFunction = true }
+                    entityInfo
+                    whereExpr
             with :? QueryResolveException as e ->
                 raisefWithInner ResolvePermissionsException e "Failed to resolve restriction expression"
 

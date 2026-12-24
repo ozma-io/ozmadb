@@ -19,7 +19,8 @@ type ResolveAttributesException(message: string, innerException: exn, isUserExce
 
 let private attrResolutionFlags =
     { emptyExprResolutionFlags with
-        Privileged = true }
+        Privileged = true
+        AnyFunction = true }
 
 let private convertBoundAttribute (attr: ResolvedBoundAttribute) : DefaultAttribute =
     let single =

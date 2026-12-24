@@ -85,6 +85,36 @@ namespace OzmaDBSchema.PgCatalog
             }
         }
 
+        // Functions that are not immutable, but are known not to read tables, files or settings.
+        private static readonly string[] safeNonImmutableFunctions =
+        {
+            "age", "array_to_json", "array_to_string", "clock_timestamp", "concat", "concat_ws", "date_add",
+            "date_part", "date_subtract", "date_trunc", "extract", "format", "gen_random_uuid", "json_build_array",
+            "json_build_object", "jsonb_build_array", "jsonb_build_object", "jsonb_path_exists_tz",
+            "jsonb_path_match_tz", "jsonb_path_query_array_tz", "jsonb_path_query_first_tz", "phraseto_tsquery",
+            "plainto_tsquery", "quote_literal", "quote_nullable", "random", "row_to_json", "statement_timestamp",
+            "timezone", "to_char", "to_date", "to_json", "to_jsonb", "to_number", "to_timestamp", "to_tsquery",
+            "to_tsvector", "transaction_timestamp", "ts_headline", "uuidv4", "uuidv7", "websearch_to_tsquery",
+        };
+
+        // Immutable functions can't read the database, so they can't be used to get around permissions.
+        // Everything else has to be listed explicitly: `schema_to_xml` or `query_to_xml` read any table.
+        public async Task<IEnumerable<string>> GetSafePgCatalogFunctionNames(CancellationToken cancellationToken)
+        {
+            var volatilities = await this.Procs
+                .AsNoTracking()
+                .Where(p => this.Namespaces.Any(ns => ns.Oid == p.ProNamespace && ns.NspName == "pg_catalog"))
+                .Select(p => new { p.ProName, p.ProVolatile })
+                .Distinct()
+                .ToListAsync(cancellationToken);
+
+            return volatilities
+                .GroupBy(p => p.ProName)
+                .Where(group => group.All(p => p.ProVolatile == 'i') || safeNonImmutableFunctions.Contains(group.Key))
+                .Select(group => group.Key)
+                .ToList();
+        }
+
         public async Task<IEnumerable<PgCatalogFunction>> GetPgCatalogFunctions(CancellationToken cancellationToken)
         {
             // Dangerous/privileged functions that should never be exposed to users.

@@ -47,7 +47,7 @@ type private Phase1Resolver
         flags: ExprResolutionFlags,
         userViews: GeneratedUserViews,
         findExistingView: FindExistingView,
-        pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>
+        pgFunctions: SQL.PgFunctions
     ) =
     let getDefaultAttribute (fieldRef: ResolvedFieldRef) (name: AttributeName) : DefaultAttribute option =
         monad {
@@ -132,14 +132,15 @@ type private Phase1Resolver
 
 let private uvResolutionFlags =
     { emptyExprResolutionFlags with
-        Privileged = true }
+        Privileged = true
+        AnyFunction = true }
 
 let resolveUserViews
     (layout: Layout)
     (defaultAttrs: MergedDefaultAttributes)
     (forceAllowBroken: bool)
     (userViews: GeneratedUserViews)
-    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
+    (pgFunctions: SQL.PgFunctions)
     : UserViews =
     let phase1 =
         Phase1Resolver(
@@ -159,7 +160,7 @@ let resolveAnonymousUserView
     (isPrivileged: bool)
     (defaultAttrs: MergedDefaultAttributes)
     (findExistingView: FindExistingView)
-    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
+    (pgFunctions: SQL.PgFunctions)
     (homeSchema: SchemaName option)
     (q: string)
     : ResolvedUserView =
@@ -169,7 +170,8 @@ let resolveAnonymousUserView
             defaultAttrs,
             false,
             { emptyExprResolutionFlags with
-                Privileged = isPrivileged },
+                Privileged = isPrivileged
+                AnyFunction = isPrivileged },
             emptyGeneratedUserViews,
             findExistingView,
             pgFunctions

@@ -119,7 +119,7 @@ type IContext =
     abstract member DefaultAttrs: MergedDefaultAttributes
     abstract member Triggers: MergedTriggers
     abstract member Domains: LayoutDomains
-    abstract member PgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>
+    abstract member PgFunctions: SQL.PgFunctions
 
     abstract member CancellationToken: CancellationToken with get, set
     // Cancellation token that is used to commit all changes.

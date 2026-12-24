@@ -235,6 +235,18 @@ let sqlKnownFunctions: Map<FunctionName, FunctionSignaturesMap> =
           (SQLName "row_number", funToSignatures [ ([||], HTScalar(Some STInt)) ]) ]
 
 // Build a function signatures map from pg_catalog proc entries.
+// Functions of the database that OzmaQL can call.
+[<NoEquality; NoComparison>]
+type PgFunctions =
+    { Signatures: Map<FunctionName, FunctionSignaturesMap>
+      // Functions which can't be used to read data around permissions. Only these are available
+      // in queries that are not written by an administrator.
+      Unprivileged: Set<FunctionName> }
+
+let emptyPgFunctions =
+    { Signatures = Map.empty
+      Unprivileged = Set.empty }
+
 // Functions already in sqlKnownFunctions are skipped (manual definitions take precedence).
 // Only functions where all arg/return types map to known SimpleTypes are included.
 let buildPgCatalogFunctions (procs: PgCatalogFunction seq) : Map<FunctionName, FunctionSignaturesMap> =
