@@ -14,6 +14,7 @@ open Microsoft.FSharp.Quotations
 open OzmaDB.OzmaUtils
 open OzmaDBSchema.System
 open OzmaDB.OzmaQL.AST
+open OzmaDB.Triggers.Types
 open OzmaDB.Layout.Types
 open OzmaDB.Connection
 open OzmaDB.Operations.Entity
@@ -273,13 +274,16 @@ let makeAllActionsMap (allSchemas: Schema seq) : Map<ResolvedEntityRef, Action> 
              action)))
     |> Map.ofSeq
 
-let makeAllTriggersMap (allSchemas: Schema seq) : Map<ResolvedEntityRef, Trigger> =
+let makeAllTriggersMap (allSchemas: Schema seq) : Map<TriggerRef, Trigger> =
     allSchemas
     |> Seq.collect (fun schema ->
         schema.Triggers
         |> Seq.ofObj
         |> Seq.map (fun trigger ->
             ({ Schema = OzmaQLName schema.Name
+               Entity =
+                 { Schema = OzmaQLName trigger.TriggerEntity.Schema.Name
+                   Name = OzmaQLName trigger.TriggerEntity.Name }
                Name = OzmaQLName trigger.Name },
              trigger)))
     |> Map.ofSeq

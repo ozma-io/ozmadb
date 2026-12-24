@@ -77,6 +77,9 @@ let private makeSourceRole (role: Role) : SourceRole =
                 yield
                     SPTTrigger
                         { Schema = OzmaQLName t.Trigger.Schema.Name
+                          Entity =
+                            { Schema = OzmaQLName t.Trigger.TriggerEntity.Schema.Name
+                              Name = OzmaQLName t.Trigger.TriggerEntity.Name }
                           Name = OzmaQLName t.Trigger.Name }
         }
         |> Set.ofSeq

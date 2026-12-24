@@ -28,15 +28,11 @@ open OzmaDB.Operations.Command
 open OzmaDB.API.Types
 
 let private isTriggerPrivileged (triggerRef: TriggerRef) (role: ResolvedRole) : bool =
-    let nameRef =
-        { Schema = triggerRef.Schema
-          Name = triggerRef.Name }
-
     role.PrivilegedTriggers
     |> Set.exists (function
         | SPTAll -> true
         | SPTSchema schema -> schema = triggerRef.Schema
-        | SPTTrigger ref -> ref = nameRef)
+        | SPTTrigger ref -> ref = triggerRef)
 
 let private insertEntryComments (ref: ResolvedEntityRef) (role: RoleType) (_arguments: LocalArgumentsMap) =
     let refStr = sprintf "insert into %O" ref
