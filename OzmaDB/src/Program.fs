@@ -101,10 +101,15 @@ type private DatabaseInstances
                     new InstancesContext(builder.Options)
 
                 try
+                    let lowerHost = host.ToLowerInvariant()
+
                     let! result =
                         readOnlyInstances.Instances
                             .AsNoTracking()
-                            .FirstOrDefaultAsync((fun x -> x.Name = host && x.Enabled), cancellationToken)
+                            .FirstOrDefaultAsync(
+                                (fun x -> x.Name.ToLower() = lowerHost && x.Enabled),
+                                cancellationToken
+                            )
 
                     do! readOnlyInstances.DisposeAsync()
 
@@ -245,6 +250,8 @@ type private StaticInstance
 
         member this.SetExtraConnectionOptions(builder: NpgsqlConnectionStringBuilder) =
             builder.CommandTimeout <- 0
+            builder.ConnectionIdleLifetime <- 30
+            builder.MaxAutoPrepare <- 50
             ()
 
 let private appEndpoints (serviceProvider: IServiceProvider) : Endpoint list =

@@ -5,7 +5,6 @@ open System.Linq
 open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 open Microsoft.EntityFrameworkCore
-open Newtonsoft.Json
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
@@ -31,16 +30,13 @@ let private canExplain: RoleType -> bool =
 let private userViewComments
     (source: UserViewSource)
     (role: RoleType)
-    (arguments: ArgumentValuesMap)
-    (chunk: SourceQueryChunk)
+    (_arguments: ArgumentValuesMap)
+    (_chunk: SourceQueryChunk)
     =
     let sourceStr =
         match source with
-        | UVAnonymous q -> sprintf "(%s)" q
+        | UVAnonymous _ -> "anonymous view"
         | UVNamed ref -> ref.ToOzmaQLString()
-
-    let argumentsStr = sprintf ", arguments %s" (JsonConvert.SerializeObject arguments)
-    let chunkStr = sprintf ", chunk %s" (JsonConvert.SerializeObject chunk)
 
     let roleStr =
         match role with
@@ -48,7 +44,7 @@ let private userViewComments
         | RTRole role when role.CanRead -> ""
         | RTRole role -> sprintf ", role %O" role.Ref
 
-    String.concat "" [ sourceStr; argumentsStr; chunkStr; roleStr ]
+    String.concat "" [ sourceStr; roleStr ]
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with
@@ -75,6 +71,21 @@ type UserViewsAPI(api: IOzmaDBAPI) =
     let ctx = rctx.Context
     let logger = ctx.LoggerFactory.CreateLogger<UserViewsAPI>()
 
+    let checkDeniedUserView (ref: ResolvedUserViewRef) : Result<unit, UserViewErrorInfo> =
+        match rctx.User.Effective.Type with
+        | RTRoot -> Ok()
+        | RTRole role when role.CanRead -> Ok()
+        | RTRole role ->
+            let deniedViews =
+                match role.Role with
+                | None -> Set.empty
+                | Some r -> r.DeniedUserViews
+
+            if Set.contains ref deniedViews then
+                Error(UVEAccessDenied(sprintf "Access to user view %O is denied" ref))
+            else
+                Ok()
+
     let resolveSource
         (source: UserViewSource)
         (flags: UserViewFlags)
@@ -91,26 +102,30 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                     return Ok anon
                 | UVNamed ref ->
-                    if flags.ForceRecompile then
-                        let! uv =
-                            ctx.Transaction.System.UserViews
-                                .AsQueryable()
-                                .Where(fun uv -> uv.Schema.Name = string ref.Schema && uv.Name = string ref.Name)
-                                .FirstOrDefaultAsync(ctx.CancellationToken)
+                    match checkDeniedUserView ref with
+                    | Error e -> return Error e
+                    | Ok() ->
 
-                        if isNull uv then
-                            return Error UVENotFound
+                        if flags.ForceRecompile then
+                            let! uv =
+                                ctx.Transaction.System.UserViews
+                                    .AsQueryable()
+                                    .Where(fun uv -> uv.Schema.Name = string ref.Schema && uv.Name = string ref.Name)
+                                    .FirstOrDefaultAsync(ctx.CancellationToken)
+
+                            if isNull uv then
+                                return Error UVENotFound
+                            else
+                                let! anon = ctx.ResolveAnonymousView true (Some ref.Schema) uv.Query
+                                return Ok <| applyFlags flags anon
                         else
-                            let! anon = ctx.ResolveAnonymousView true (Some ref.Schema) uv.Query
-                            return Ok <| applyFlags flags anon
-                    else
-                        match ctx.UserViews.Find ref with
-                        | None -> return Error UVENotFound
-                        | Some(Error e) ->
-                            logger.LogError(e.Error, "Requested user view {uv} is broken", ref)
-                            let msg = sprintf "User view %O is broken: %s" ref (fullUserMessage e.Error)
-                            return Error <| UVEOther msg
-                        | Some(Ok cached) -> return Ok <| applyFlags flags cached
+                            match ctx.UserViews.Find ref with
+                            | None -> return Error UVENotFound
+                            | Some(Error e) ->
+                                logger.LogError(e.Error, "Requested user view {uv} is broken", ref)
+                                let msg = sprintf "User view %O is broken: %s" ref (fullUserMessage e.Error)
+                                return Error <| UVEOther msg
+                            | Some(Ok cached) -> return Ok <| applyFlags flags cached
             with
             | :? UserViewResolveException as ex when ex.IsUserException ->
                 logger.LogError(ex, "Failed to compile user view {uv}", source)
@@ -174,9 +189,25 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                             let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                             let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
-                            let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+
+                            let (extraLocalArgs, query, baseQuery) =
+                                if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+                                    queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
+                                else
+                                    let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+
+                                    (extraLocalArgs, query, query)
+
                             let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-                            let compiled = { compiled with Query = query }
+
+                            let compiled =
+                                { compiled with
+                                    Query = query
+                                    RequestLinesNumberBaseExpression =
+                                        if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+                                            Some baseQuery.Expression
+                                        else
+                                            None }
 
                             let maybeArgs =
                                 Option.map
@@ -231,9 +262,24 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                         let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                         let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
-                        let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+
+                        let (extraLocalArgs, query, baseQuery) =
+                            if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+                                queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
+                            else
+                                let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+                                (extraLocalArgs, query, query)
+
                         let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-                        let compiled = { compiled with Query = query }
+
+                        let compiled =
+                            { compiled with
+                                Query = query
+                                RequestLinesNumberBaseExpression =
+                                    if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+                                        Some baseQuery.Expression
+                                    else
+                                        None }
 
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments

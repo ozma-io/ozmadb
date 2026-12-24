@@ -137,25 +137,41 @@ let private coalesceJsonArray (exprs : ParsedFieldExpr list) : ParsedFieldExpr =
     | None -> List.toArray exprs |> FEJsonArray
     | Some vals -> vals |> Seq.map JToken.FromObject |> jsonArray :> JToken |> ComparableJToken |> FJson |> FEValue
 
-let private makeFunc (name : OzmaQLName) (exprs : ParsedFieldExpr array) : ParsedFieldExpr =
+let private makeFunc (name : OzmaQLName) (exprs : ParsedFieldExpr array) (filter : ParsedFieldExpr option) : ParsedFieldExpr =
     if Map.containsKey name allowedAggregateFunctions && Array.length exprs > 0 then
-        FEAggFunc (name, AEAll exprs)
+        FEAggFunc (name, AEAll(exprs, [||]), filter)
     else
-        FEFunc (name, exprs)
+        match filter with
+        | None -> FEFunc (name, exprs)
+        | Some _ -> failwithf "FILTER clause is only supported for aggregate functions %O" name
 
-let private makeAggFunc (name : OzmaQLName) (expr : ParsedAggExpr) : ParsedFieldExpr =
+let private makeExtractFunc (name : OzmaQLName) (part : string) (expr : ParsedFieldExpr) : ParsedFieldExpr =
+    if name = OzmaQLName "extract" then
+        FEFunc (OzmaQLName "date_part", [| FEValue (FString part); expr |])
+    else
+        failwithf "Unknown function syntax %O(... FROM ...)" name
+
+let private makeAggFunc (name : OzmaQLName) (expr : ParsedAggExpr) (filter : ParsedFieldExpr option) : ParsedFieldExpr =
     if Map.containsKey name allowedAggregateFunctions then
         match expr with
-        | AEAll exprs when Array.length exprs = 0 -> failwithf "No arguments to an aggregate function %O" name
+        | AEAll(exprs, _) when Array.length exprs = 0 -> failwithf "No arguments to an aggregate function %O" name
         | _ -> ()
-        FEAggFunc (name, expr)
+        FEAggFunc (name, expr, filter)
     else
         failwithf "Unknown aggregate function %O" name
+
+let private makeWindowFunc (name : OzmaQLName) (exprs : ParsedFieldExpr array) (window : WindowClause<EntityRef, LinkedFieldRef>) : ParsedFieldExpr =
+    FEWindowFunc (name, exprs, window)
 
 let private addOrderLimitClause (orderLimit : ParsedOrderLimitClause) : ParsedSelectTreeExpr -> ParsedSelectTreeExpr = function
     | SSelect sel -> SSelect { sel with OrderLimit = orderLimit }
     | SValues _ -> failwith "RDER BY and LIMIT/OFFSET support for VALUES is not implemented"
     | SSetOp op -> SSetOp { op with OrderLimit = orderLimit }
+
+let private parseIntervalLiteral (value : string) : FieldValue =
+    match OzmaDB.SQL.Utils.trySqlInterval value with
+    | Some interval -> FInterval interval
+    | None -> failwithf "Invalid interval literal: %s" value
 
 %}
 
@@ -203,6 +219,7 @@ let private addOrderLimitClause (orderLimit : ParsedOrderLimitClause) : ParsedSe
 %token MINUS
 %token MULTIPLY
 %token DIVIDE
+%token MOD
 %token AMPERSAND
 %token MATCH_REGEX
 %token MATCH_REGEX_CI
@@ -219,10 +236,13 @@ let private addOrderLimitClause (orderLimit : ParsedOrderLimitClause) : ParsedSe
 %token RIGHT
 %token INNER
 %token OUTER
+%token CROSS
 %token JOIN
 %token ON
 %token ORDER
 %token BY
+%token OVER
+%token PARTITION
 %token AS
 %token ASC
 %token DESC
@@ -232,6 +252,7 @@ let private addOrderLimitClause (orderLimit : ParsedOrderLimitClause) : ParsedSe
 %token ILIKE
 %token SIMILAR
 %token IN
+%token BETWEEN
 %token IS
 %token TO
 %token NOT
@@ -283,9 +304,11 @@ let private addOrderLimitClause (orderLimit : ParsedOrderLimitClause) : ParsedSe
 %token PER
 %token ROW
 %token INTERNAL
+%token EXISTS
 %token FIELD
 %token DOMAIN
 %token TYPE
+%token FILTER
 
 // Types
 %token INT_TYPE
@@ -313,7 +336,7 @@ let private addOrderLimitClause (orderLimit : ParsedOrderLimitClause) : ParsedSe
 %nonassoc IN LIKE ILIKE SIMILAR
 %left LIKE_OP NOT_LIKE_OP ILIKE_OP NOT_ILIKE_OP MATCH_REGEX MATCH_REGEX_CI NOT_MATCH_REGEX NOT_MATCH_REGEX_CI CONCAT ARROW DOUBLE_ARROW
 %left PLUS MINUS
-%left MULTIPLY DIVIDE
+%left MULTIPLY DIVIDE MOD
 %left DOUBLE_COLON
 %left DOT
 
@@ -471,14 +494,19 @@ SetOp:
     | INTERSECT { Intersect }
     | EXCEPT    { Except }
 
+OptDistinct:
+    |          { false }
+    | DISTINCT { true }
+
 SingleSelect:
-    | SELECT OptQueryResults OptFromClause OptWhereClause OptGroupByClause {
-        let (attributes, results) = splitResults $2
+    | SELECT OptDistinct OptQueryResults OptFromClause OptWhereClause OptGroupByClause {
+        let (attributes, results) = splitResults $3
         { Attributes = attributes
           Results = results
-          From = $3
-          Where = $4
-          GroupBy = $5
+          Distinct = $2
+          From = $4
+          Where = $5
+          GroupBy = $6
           OrderLimit = emptyOrderLimitClause
           Extra = ObjectMap.empty
         }
@@ -639,7 +667,8 @@ QuerySource:
 
 JoinedTable:
     | LEFT_PAREN JoinedTable RIGHT_PAREN { $2 }
-    | QuerySource JoinType JOIN QuerySource ON FieldExpr { FJoin { Type = $2; A = $1; B = $4; Condition = $6 } }
+    | QuerySource JoinType JOIN QuerySource ON FieldExpr { FJoin { Type = $2; A = $1; B = $4; Condition = Some $6 } }
+    | QuerySource CROSS JOIN QuerySource { FJoin { Type = Cross; A = $1; B = $4; Condition = None } }
 
 ColumnAliases:
     | LEFT_PAREN ColumnAliasesList RIGHT_PAREN { List.toArray $2 }
@@ -793,6 +822,7 @@ FieldExprMisc:
     | FieldExprMisc MINUS FieldExprMisc              { FEBinaryOp ($1, BOMinus, $3) }
     | FieldExprMisc MULTIPLY FieldExprMisc           { FEBinaryOp ($1, BOMultiply, $3) }
     | FieldExprMisc DIVIDE FieldExprMisc             { FEBinaryOp ($1, BODivide, $3) }
+    | FieldExprMisc MOD FieldExprMisc                { FEBinaryOp ($1, BOMod, $3) }
 
     // Now the same, but for ANY/ALL. I hate this.
     | FieldExprMisc LIKE_OP AnyAllOp            { $3 BOLike $1 }
@@ -810,9 +840,13 @@ FieldExprMisc:
     | FieldExprMisc MINUS AnyAllOp              { $3 BOMinus $1 }
     | FieldExprMisc MULTIPLY AnyAllOp           { $3 BOMultiply $1 }
     | FieldExprMisc DIVIDE AnyAllOp             { $3 BODivide $1 }
+    | FieldExprMisc MOD AnyAllOp                { $3 BOMod $1 }
 
+    | FieldExprMisc LEFT_BRACKET FieldExpr RIGHT_BRACKET { FEArrayIndex($1, $3) }
     | FieldExprMisc IN FieldInSource            { inExpr FEIn FEInQuery $1 $3 }
     | FieldExprMisc NOT IN FieldInSource        { inExpr FENotIn FENotInQuery $1 $4 }
+    | FieldExprMisc BETWEEN FieldExprMisc AND FieldExprMisc { FEBetween($1, $3, $5) }
+    | FieldExprMisc NOT BETWEEN FieldExprMisc AND FieldExprMisc { FENotBetween($1, $4, $6) }
     | FieldExprMisc DOUBLE_COLON ExprFieldType  { FECast ($1, $3) }
     | CaseExpr                                  { $1 }
     | MatchExpr                                 { $1 }
@@ -822,19 +856,48 @@ FieldExprMisc:
     | LinkedFieldRef GET_FIELD_ATTR Name        { FEFieldAttr ($1, $3) }
     | LinkedFieldRef                            { FERef $1 }
     | Value                                     { FEValue $1 }
-    | Name ParenedExprList                      { makeFunc $1 $2 }
-    | Name LEFT_PAREN AggFuncArgs RIGHT_PAREN   { makeAggFunc $1 $3 }
+    | Name ParenedExprList OVER WindowClause    { makeWindowFunc $1 $2 $4 }
+    | Name LEFT_PAREN ID FROM FieldExpr RIGHT_PAREN { makeExtractFunc $1 $3 $5 }
+    | Name LEFT_PAREN ExprList ORDER BY WindowOrderByList RIGHT_PAREN OptAggFilter { makeAggFunc $1 (AEAll($3, List.toArray $6)) $8 }
+    | Name ParenedExprList OptAggFilter         { makeFunc $1 $2 $3 }
+    | Name LEFT_PAREN AggFuncArgs RIGHT_PAREN OptAggFilter { makeAggFunc $1 $3 $5 }
     // Special case for supporting `lest` SQL function.
     | LEFT ParenedExprList                      { FEFunc (OzmaQLName "left", $2) }
     | JsonObject                                { $1 }
     | JsonArray                                 { $1 }
     | SelectWithParens                          { FESubquery $1 }
+    | EXISTS SelectWithParens                   { FEExists $2 }
     | LEFT_PAREN FieldExpr RIGHT_PAREN          { $2 }
 
+WindowClause:
+    | LEFT_PAREN WindowPartitionBy WindowOrderBy RIGHT_PAREN { { PartitionBy = $2; OrderBy = $3 } }
+
+WindowPartitionBy:
+    |                             { [||] }
+    | PARTITION BY NonEmptyExprList { $3 }
+
+WindowOrderBy:
+    |                        { [||] }
+    | ORDER BY WindowOrderByList { List.toArray $3 }
+
+WindowOrderByList:
+    | WindowOrderByExpr                         { [$1] }
+    | WindowOrderByExpr COMMA                   { [$1] }
+    | WindowOrderByExpr COMMA WindowOrderByList { $1 :: $3 }
+
+WindowOrderByExpr:
+    | FieldExpr SortOrder NullsOrder { ({ Expr = $1; Order = $2; Nulls = $3 } : WindowOrderColumn<EntityRef, LinkedFieldRef>) }
+
 AggFuncArgs:
-    | ALL ExprList       { AEAll $2 }
-    | DISTINCT FieldExpr { AEDistinct $2 }
-    | MULTIPLY           { AEStar }
+    | ALL ExprList                     { AEAll($2, [||]) }
+    | ALL ExprList ORDER BY WindowOrderByList { AEAll($2, List.toArray $5) }
+    | DISTINCT FieldExpr               { AEDistinct($2, [||]) }
+    | DISTINCT FieldExpr ORDER BY WindowOrderByList { AEDistinct($2, List.toArray $5) }
+    | MULTIPLY                         { AEStar }
+
+OptAggFilter:
+    |                                      { None }
+    | FILTER LEFT_PAREN WHERE FieldExpr RIGHT_PAREN { Some $4 }
 
 CaseExpr:
     | CASE CaseWhenList CaseElse END { FECase (List.toArray $2, $3) }
@@ -893,6 +956,7 @@ Value:
     | MINUS INT                              { FInt (-$2) }
     | MINUS DECIMAL                          { FDecimal (-$2) }
     | STRING                                 { FString $1 }
+    | INTERVAL_TYPE STRING                   { parseIntervalLiteral $2 }
     | BOOL                                   { FBool $1 }
     | UserViewRef                            { FUserViewRef $1 }
     | ARRAY LEFT_BRACKET Array RIGHT_BRACKET { $3 }

@@ -787,7 +787,7 @@ let private loadRestoredRows
                     { A = from
                       B = referenceFrom
                       Type = Left
-                      Condition = joinCheck }
+                      Condition = Some joinCheck }
 
                 from <- FJoin join
 
@@ -890,7 +890,7 @@ let private loadRestoredRows
         { A = from
           B = sourceFrom
           Type = Left
-          Condition = joinCheck }
+          Condition = Some joinCheck }
 
     let singleSelect =
         { emptySingleSelectExpr with
@@ -1422,12 +1422,6 @@ let restoreSchemas
 
         let! layoutUpdate = updateLayout conn.System newLayout cancellationToken
 
-        let! permissionsUpdate =
-            try
-                updatePermissions conn.System newPerms cancellationToken
-            with :? SystemUpdaterException as e ->
-                raisefUserWithInner RestoreSchemaException e "Failed to restore permissions"
-
         let! userViewsUpdate =
             try
                 updateUserViews conn.System newUserViews cancellationToken
@@ -1457,6 +1451,13 @@ let restoreSchemas
                 updateTriggers conn.System newTriggers cancellationToken
             with :? SystemUpdaterException as e ->
                 raisefUserWithInner RestoreSchemaException e "Failed to restore triggers"
+
+        // Roles refer to user views, actions and triggers.
+        let! permissionsUpdate =
+            try
+                updatePermissions conn.System newPerms cancellationToken
+            with :? SystemUpdaterException as e ->
+                raisefUserWithInner RestoreSchemaException e "Failed to restore permissions"
 
         let fullUpdate =
             seq {
