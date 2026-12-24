@@ -18,6 +18,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
+          global-json-file: ./global.json
           cache: true
           cache-dependency-path: |
             ./OzmaUtils/packages.lock.json
@@ -26,14 +27,14 @@ jobs:
       - name: Restore
         run: |
           dotnet tool restore
-          dotnet restore --locked-mode -r linux-x64
+          dotnet restore --locked-mode
       - name: Check formatting
         run: |
-          dotnet format --no-restore --verify-no-changes
+          dotnet format OzmaDBSchema/OzmaDBSchema.csproj --no-restore --verify-no-changes
           dotnet tool run fantomas --check .
       - name: Build Release
         run: |
-          dotnet publish --no-restore -o out/ozmadb -c Release -r linux-x64 OzmaDB/OzmaDB.fsproj
+          dotnet publish --no-restore -o out/ozmadb -c Release OzmaDB/OzmaDB.fsproj
       - name: Upload Artifacts
         id: upload
         uses: actions/upload-artifact@v4

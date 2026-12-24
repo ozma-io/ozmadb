@@ -12,6 +12,7 @@ open FSharpPlus
 open System.Security.Cryptography
 
 open OzmaDB.OzmaUtils
+open OzmaDB.Operations.UserDefinedDDL
 open OzmaDB.SQL.Meta
 open OzmaDB.SQL.Migration
 open OzmaDB.OzmaQL.AST
@@ -49,6 +50,9 @@ open OzmaDB.Triggers.Types
 open OzmaDB.Triggers.Source
 open OzmaDB.Triggers.Update
 open OzmaDB.Triggers.Run
+open OzmaDB.Triggers.Schema
+open OzmaDB.Triggers.Merge
+open OzmaDB.Triggers.TimeSQL
 open OzmaDB.UserViews.Types
 open OzmaDB.UserViews.DryRun
 open OzmaDB.UserViews.Update
@@ -678,7 +682,12 @@ let initialMigratePreload
         let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
         let currentSystemMeta = filterPreloadedMeta preload currentMeta
 
-        let systemMigration = planDatabaseMigration currentSystemMeta newSystemMeta
+        let! protectedFunctions = getProtectedUserFunctions conn cancellationToken
+
+        let planMigration current wanted =
+            planDatabaseMigration current wanted |> protectUserFunctions protectedFunctions
+
+        let systemMigration = planMigration currentSystemMeta newSystemMeta
         let! _ = migrateDatabase conn.Connection.Query systemMigration cancellationToken
 
         // Second migration shouldn't produce any changes.
@@ -686,7 +695,7 @@ let initialMigratePreload
             task {
                 let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
                 let currentSystemMeta = filterPreloadedMeta preload currentMeta
-                let systemMigration = planDatabaseMigration currentSystemMeta newSystemMeta
+                let systemMigration = planMigration currentSystemMeta newSystemMeta
 
                 if Array.isEmpty systemMigration then
                     return true
@@ -786,21 +795,35 @@ let initialMigratePreload
         let userLayout =
             filterLayout (fun name -> not <| Map.containsKey name preloadLayout.Schemas) layout
 
-        let (_, newUserMeta) = buildFullLayoutMeta layout userLayout
+        let! sourceTriggers = buildSchemaTriggers conn.System None cancellationToken
+
+        let mergedTriggers =
+            resolveTriggers layout true sourceTriggers |> mergeTriggers layout
+
+        for ref in unsupportedTimeTriggers layout userLayout mergedTriggers do
+            logger.LogWarning("Time triggers are not supported for system entities: {entity}", ref)
+
+        let (_, newLayoutMeta) = buildFullLayoutMeta layout userLayout
+
+        let newUserMeta =
+            buildTimeTriggersMeta layout userLayout mergedTriggers
+            |> SQL.unionDatabaseMeta newLayoutMeta
 
         let currentUserMeta =
             { filterUserMeta preload currentMeta with
                 Extensions = newSystemMeta.Extensions }
 
-        let userMigration = planDatabaseMigration currentUserMeta newUserMeta
+        let userMigration = planMigration currentUserMeta newUserMeta
         let! _ = migrateDatabase conn.Connection.Query userMigration cancellationToken
+
+        do! syncTimeTriggerTasks conn.Connection.Query layout userLayout mergedTriggers userMigration cancellationToken
 
         // Second migration shouldn't produce any changes.
         let sanityCheck () =
             task {
                 let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
                 let currentUserMeta = filterUserMeta preload currentMeta
-                let systemMigration = planDatabaseMigration currentUserMeta newUserMeta
+                let systemMigration = planMigration currentUserMeta newUserMeta
 
                 if Array.isEmpty systemMigration then
                     return true
@@ -813,5 +836,10 @@ let initialMigratePreload
 
         assert (Task.awaitSync <| sanityCheck ())
 
-        return (not <| updateResultIsEmpty fullUpdate, layout, newUserMeta)
+        let! restored = restoreMissingUserFunctions conn cancellationToken
+
+        if restored > 0 then
+            logger.LogInformation("Restored {Count} missing registered SQL functions", restored)
+
+        return (restored > 0 || not (updateResultIsEmpty fullUpdate), layout, newUserMeta)
     }

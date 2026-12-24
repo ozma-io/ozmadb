@@ -374,6 +374,7 @@ type JoinType =
     | Left
     | Right
     | Outer
+    | Cross
 
     override this.ToString() = this.ToOzmaQLString()
 
@@ -383,6 +384,7 @@ type JoinType =
         | Right -> "RIGHT"
         | Inner -> "INNER"
         | Outer -> "OUTER"
+        | Cross -> "CROSS"
 
     interface IOzmaQLString with
         member this.ToOzmaQLString() = this.ToOzmaQLString()
@@ -550,6 +552,7 @@ type BinaryOperator =
     | BOMinus
     | BOMultiply
     | BODivide
+    | BOMod
     | BOJsonArrow
     | BOJsonTextArrow
 
@@ -576,6 +579,7 @@ type BinaryOperator =
         | BOMinus -> "-"
         | BOMultiply -> "*"
         | BODivide -> "/"
+        | BOMod -> "%"
         | BOJsonArrow -> "->"
         | BOJsonTextArrow -> "->>"
 
@@ -769,6 +773,45 @@ and [<NoEquality; NoComparison>] Attribute<'e, 'f> when 'e :> IOzmaQLName and 'f
     interface IOzmaQLString with
         member this.ToOzmaQLString() = this.ToOzmaQLString()
 
+and [<NoEquality; NoComparison>] WindowOrderColumn<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
+    { Expr: FieldExpr<'e, 'f>
+      Order: SortOrder option
+      Nulls: NullsOrder option }
+
+    override this.ToString() = this.ToOzmaQLString()
+
+    member this.ToOzmaQLString() =
+        let orderStr = optionToOzmaQLString this.Order
+        let nullsStr = optionToOzmaQLString this.Nulls
+        String.concatWithWhitespaces [ this.Expr.ToOzmaQLString(); orderStr; nullsStr ]
+
+    interface IOzmaQLString with
+        member this.ToOzmaQLString() = this.ToOzmaQLString()
+
+and [<NoEquality; NoComparison>] WindowClause<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
+    { PartitionBy: FieldExpr<'e, 'f>[]
+      OrderBy: WindowOrderColumn<'e, 'f>[] }
+
+    override this.ToString() = this.ToOzmaQLString()
+
+    member this.ToOzmaQLString() =
+        let partitionByStr =
+            if Array.isEmpty this.PartitionBy then
+                ""
+            else
+                sprintf "PARTITION BY %s" (this.PartitionBy |> Seq.map toOzmaQLString |> String.concat ", ")
+
+        let orderByStr =
+            if Array.isEmpty this.OrderBy then
+                ""
+            else
+                sprintf "ORDER BY %s" (this.OrderBy |> Seq.map toOzmaQLString |> String.concat ", ")
+
+        String.concatWithWhitespaces [ partitionByStr; orderByStr ]
+
+    interface IOzmaQLString with
+        member this.ToOzmaQLString() = this.ToOzmaQLString()
+
 and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
     | FEValue of FieldValue
     | FERef of 'f
@@ -784,10 +827,13 @@ and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
     | FENotSimilarTo of FieldExpr<'e, 'f> * FieldExpr<'e, 'f>
     | FEIn of FieldExpr<'e, 'f> * FieldExpr<'e, 'f>[]
     | FENotIn of FieldExpr<'e, 'f> * FieldExpr<'e, 'f>[]
+    | FEBetween of FieldExpr<'e, 'f> * FieldExpr<'e, 'f> * FieldExpr<'e, 'f>
+    | FENotBetween of FieldExpr<'e, 'f> * FieldExpr<'e, 'f> * FieldExpr<'e, 'f>
     | FEInQuery of FieldExpr<'e, 'f> * SelectExpr<'e, 'f>
     | FENotInQuery of FieldExpr<'e, 'f> * SelectExpr<'e, 'f>
     | FEAny of FieldExpr<'e, 'f> * BinaryOperator * FieldExpr<'e, 'f>
     | FEAll of FieldExpr<'e, 'f> * BinaryOperator * FieldExpr<'e, 'f>
+    | FEArrayIndex of FieldExpr<'e, 'f> * FieldExpr<'e, 'f>
     | FECast of FieldExpr<'e, 'f> * FieldType<'e>
     | FEIsNull of FieldExpr<'e, 'f>
     | FEIsNotNull of FieldExpr<'e, 'f>
@@ -796,8 +842,10 @@ and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
     | FEJsonArray of FieldExpr<'e, 'f>[]
     | FEJsonObject of Map<OzmaQLName, FieldExpr<'e, 'f>>
     | FEFunc of FunctionName * FieldExpr<'e, 'f>[]
-    | FEAggFunc of FunctionName * AggExpr<'e, 'f>
+    | FEWindowFunc of FunctionName * FieldExpr<'e, 'f>[] * WindowClause<'e, 'f>
+    | FEAggFunc of FunctionName * AggExpr<'e, 'f> * (FieldExpr<'e, 'f> option)
     | FESubquery of SelectExpr<'e, 'f>
+    | FEExists of SelectExpr<'e, 'f>
     | FEInheritedFrom of 'f * SubEntityRef
     | FEOfType of 'f * SubEntityRef
 
@@ -825,10 +873,15 @@ and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
             sprintf "(%s) NOT IN (%s)" (e.ToOzmaQLString()) (vals |> Seq.map toOzmaQLString |> String.concat ", ")
         | FEInQuery(e, query) -> sprintf "(%s) IN (%s)" (e.ToOzmaQLString()) (query.ToOzmaQLString())
         | FENotInQuery(e, query) -> sprintf "(%s) NOT IN (%s)" (e.ToOzmaQLString()) (query.ToOzmaQLString())
+        | FEBetween(e, lo, hi) ->
+            sprintf "(%s) BETWEEN (%s) AND (%s)" (e.ToOzmaQLString()) (lo.ToOzmaQLString()) (hi.ToOzmaQLString())
+        | FENotBetween(e, lo, hi) ->
+            sprintf "(%s) NOT BETWEEN (%s) AND (%s)" (e.ToOzmaQLString()) (lo.ToOzmaQLString()) (hi.ToOzmaQLString())
         | FEAny(e, op, arr) ->
             sprintf "(%s) %s ANY (%s)" (e.ToOzmaQLString()) (op.ToOzmaQLString()) (arr.ToOzmaQLString())
         | FEAll(e, op, arr) ->
             sprintf "(%s) %s ALL (%s)" (e.ToOzmaQLString()) (op.ToOzmaQLString()) (arr.ToOzmaQLString())
+        | FEArrayIndex(arr, idx) -> sprintf "(%s)[%s]" (arr.ToOzmaQLString()) (idx.ToOzmaQLString())
         | FECast(e, typ) -> sprintf "(%s) :: %s" (e.ToOzmaQLString()) (typ.ToOzmaQLString())
         | FEIsNull e -> sprintf "(%s) IS NULL" (e.ToOzmaQLString())
         | FEIsNotNull e -> sprintf "(%s) IS NOT NULL" (e.ToOzmaQLString())
@@ -865,8 +918,21 @@ and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
             |> sprintf "{%s}"
         | FEFunc(name, args) ->
             sprintf "%s(%s)" (name.ToOzmaQLString()) (args |> Seq.map toOzmaQLString |> String.concat ", ")
-        | FEAggFunc(name, args) -> sprintf "%s(%s)" (name.ToOzmaQLString()) (args.ToOzmaQLString())
+        | FEWindowFunc(name, args, window) ->
+            sprintf
+                "%s(%s) OVER (%s)"
+                (name.ToOzmaQLString())
+                (args |> Seq.map toOzmaQLString |> String.concat ", ")
+                (window.ToOzmaQLString())
+        | FEAggFunc(name, args, filter) ->
+            let filterStr =
+                match filter with
+                | Some expr -> sprintf "FILTER (WHERE %s)" (expr.ToOzmaQLString())
+                | None -> ""
+
+            String.concatWithWhitespaces [ sprintf "%s(%s)" (name.ToOzmaQLString()) (args.ToOzmaQLString()); filterStr ]
         | FESubquery q -> sprintf "(%s)" (q.ToOzmaQLString())
+        | FEExists q -> sprintf "EXISTS (%s)" (q.ToOzmaQLString())
         | FEInheritedFrom(f, ref) -> sprintf "%s INHERITED FROM %s" (f.ToOzmaQLString()) (ref.Ref.ToOzmaQLString())
         | FEOfType(f, ref) -> sprintf "%s OFTYPE %s" (f.ToOzmaQLString()) (ref.Ref.ToOzmaQLString())
 
@@ -874,18 +940,28 @@ and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
         member this.ToOzmaQLString() = this.ToOzmaQLString()
 
 and [<NoEquality; NoComparison>] AggExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
-    | AEAll of FieldExpr<'e, 'f>[]
-    | AEDistinct of FieldExpr<'e, 'f>
+    | AEAll of FieldExpr<'e, 'f>[] * WindowOrderColumn<'e, 'f>[]
+    | AEDistinct of FieldExpr<'e, 'f> * WindowOrderColumn<'e, 'f>[]
     | AEStar
 
     override this.ToString() = this.ToOzmaQLString()
 
     member this.ToOzmaQLString() =
+        let orderByString (orderBy: WindowOrderColumn<'e, 'f>[]) =
+            if Array.isEmpty orderBy then
+                ""
+            else
+                sprintf "ORDER BY %s" (orderBy |> Seq.map toOzmaQLString |> String.concat ", ")
+
         match this with
-        | AEAll exprs ->
+        | AEAll(exprs, orderBy) ->
             assert (not <| Array.isEmpty exprs)
-            exprs |> Array.map toOzmaQLString |> String.concat ", "
-        | AEDistinct expr -> sprintf "DISTINCT %s" (expr.ToOzmaQLString())
+
+            String.concatWithWhitespaces
+                [ exprs |> Array.map toOzmaQLString |> String.concat ", "
+                  orderByString orderBy ]
+        | AEDistinct(expr, orderBy) ->
+            String.concatWithWhitespaces [ sprintf "DISTINCT %s" (expr.ToOzmaQLString()); orderByString orderBy ]
         | AEStar -> "*"
 
     interface IOzmaQLString with
@@ -988,6 +1064,7 @@ and [<NoEquality; NoComparison>] OrderLimitClause<'e, 'f> when 'e :> IOzmaQLName
 and [<NoEquality; NoComparison>] SingleSelectExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
     { Attributes: AttributesMap<'e, 'f>
       Results: QueryResult<'e, 'f>[]
+      Distinct: bool
       From: FromExpr<'e, 'f> option
       Where: FieldExpr<'e, 'f> option
       GroupBy: FieldExpr<'e, 'f>[]
@@ -1004,6 +1081,8 @@ and [<NoEquality; NoComparison>] SingleSelectExpr<'e, 'f> when 'e :> IOzmaQLName
 
         let resultsStrs = this.Results |> Seq.map toOzmaQLString
         let resultStr = Seq.append attributesStrs resultsStrs |> String.concat ", "
+
+        let distinctStr = if this.Distinct then "DISTINCT" else ""
 
         let fromStr =
             match this.From with
@@ -1023,7 +1102,13 @@ and [<NoEquality; NoComparison>] SingleSelectExpr<'e, 'f> when 'e :> IOzmaQLName
 
         sprintf
             "SELECT %s"
-            (String.concatWithWhitespaces [ resultStr; fromStr; whereStr; groupByStr; this.OrderLimit.ToOzmaQLString() ])
+            (String.concatWithWhitespaces
+                [ distinctStr
+                  resultStr
+                  fromStr
+                  whereStr
+                  groupByStr
+                  this.OrderLimit.ToOzmaQLString() ])
 
     interface IOzmaQLString with
         member this.ToOzmaQLString() = this.ToOzmaQLString()
@@ -1107,6 +1192,7 @@ and [<NoEquality; NoComparison>] SetOperationExpr<'e, 'f> when 'e :> IOzmaQLName
 
 and [<NoEquality; NoComparison>] TableExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
     | TESelect of SelectExpr<'e, 'f>
+    | TETableFunc of FunctionName * FieldExpr<'e, 'f>[]
     | TEDomain of 'f * DomainExprInfo
     | TEFieldDomain of 'e * FieldName * DomainExprInfo
     | TETypeDomain of FieldType<'e> * DomainExprInfo
@@ -1116,6 +1202,9 @@ and [<NoEquality; NoComparison>] TableExpr<'e, 'f> when 'e :> IOzmaQLName and 'f
     member this.ToOzmaQLString() =
         match this with
         | TESelect sel -> sprintf "(%O)" sel
+        | TETableFunc(name, args) ->
+            let argsStr = args |> Seq.map toOzmaQLString |> String.concat ", "
+            sprintf "%s(%s)" (toOzmaQLString name) argsStr
         | TEDomain(ref, info) ->
             let domainStr = sprintf "DOMAIN OF %s" (toOzmaQLString ref)
             let infoStr = toOzmaQLString info
@@ -1167,17 +1256,21 @@ and [<NoEquality; NoComparison>] JoinExpr<'e, 'f> when 'e :> IOzmaQLName and 'f 
     { Type: JoinType
       A: FromExpr<'e, 'f>
       B: FromExpr<'e, 'f>
-      Condition: FieldExpr<'e, 'f> }
+      Condition: FieldExpr<'e, 'f> option }
 
     override this.ToString() = this.ToOzmaQLString()
 
     member this.ToOzmaQLString() =
-        sprintf
-            "(%s %s JOIN %s ON %s)"
-            (this.A.ToOzmaQLString())
-            (this.Type.ToOzmaQLString())
-            (this.B.ToOzmaQLString())
-            (this.Condition.ToOzmaQLString())
+        match this.Condition with
+        | None ->
+            sprintf "(%s %s JOIN %s)" (this.A.ToOzmaQLString()) (this.Type.ToOzmaQLString()) (this.B.ToOzmaQLString())
+        | Some condition ->
+            sprintf
+                "(%s %s JOIN %s ON %s)"
+                (this.A.ToOzmaQLString())
+                (this.Type.ToOzmaQLString())
+                (this.B.ToOzmaQLString())
+                (condition.ToOzmaQLString())
 
     interface IOzmaQLString with
         member this.ToOzmaQLString() = this.ToOzmaQLString()
@@ -1453,9 +1546,43 @@ let onlyFieldExprMapper (fieldFunc: 'f1 -> 'f2) =
 
 let mapAggExpr (func: FieldExpr<'e1, 'f1> -> FieldExpr<'e2, 'f2>) : AggExpr<'e1, 'f1> -> AggExpr<'e2, 'f2> =
     function
-    | AEAll exprs -> AEAll(Array.map func exprs)
-    | AEDistinct expr -> AEDistinct(func expr)
+    | AEAll(exprs, orderBy) ->
+        let newOrderBy =
+            Array.map
+                (fun (col: WindowOrderColumn<'e1, 'f1>) ->
+                    { Expr = func col.Expr
+                      Order = col.Order
+                      Nulls = col.Nulls }
+                    : WindowOrderColumn<'e2, 'f2>)
+                orderBy
+
+        AEAll(Array.map func exprs, newOrderBy)
+    | AEDistinct(expr, orderBy) ->
+        let newOrderBy =
+            Array.map
+                (fun (col: WindowOrderColumn<'e1, 'f1>) ->
+                    { Expr = func col.Expr
+                      Order = col.Order
+                      Nulls = col.Nulls }
+                    : WindowOrderColumn<'e2, 'f2>)
+                orderBy
+
+        AEDistinct(func expr, newOrderBy)
     | AEStar -> AEStar
+
+let mapWindowClause
+    (fieldFunc: FieldExpr<'e1, 'f1> -> FieldExpr<'e2, 'f2>)
+    : WindowClause<'e1, 'f1> -> WindowClause<'e2, 'f2> =
+    fun wnd ->
+        { PartitionBy = Array.map fieldFunc wnd.PartitionBy
+          OrderBy =
+            Array.map
+                (fun (col: WindowOrderColumn<'e1, 'f1>) ->
+                    { Expr = fieldFunc col.Expr
+                      Order = col.Order
+                      Nulls = col.Nulls }
+                    : WindowOrderColumn<'e2, 'f2>)
+                wnd.OrderBy }
 
 let mapScalarFieldType (func: 'e1 -> 'e2) : ScalarFieldType<'e1> -> ScalarFieldType<'e2> =
     function
@@ -1504,8 +1631,11 @@ let rec mapFieldExpr (mapper: FieldExprMapper<'e1, 'f1, 'e2, 'f2>) : FieldExpr<'
         | FENotIn(e, vals) -> FENotIn(traverse e, Array.map traverse vals)
         | FEInQuery(e, query) -> FEInQuery(traverse e, mapper.Query query)
         | FENotInQuery(e, query) -> FENotInQuery(traverse e, mapper.Query query)
+        | FEBetween(e, lo, hi) -> FEBetween(traverse e, traverse lo, traverse hi)
+        | FENotBetween(e, lo, hi) -> FENotBetween(traverse e, traverse lo, traverse hi)
         | FEAny(e, op, arr) -> FEAny(traverse e, op, traverse arr)
         | FEAll(e, op, arr) -> FEAll(traverse e, op, traverse arr)
+        | FEArrayIndex(arr, idx) -> FEArrayIndex(traverse arr, traverse idx)
         | FECast(e, typ) -> FECast(traverse e, mapFieldType mapper.EntityReference typ)
         | FEIsNull e -> FEIsNull(traverse e)
         | FEIsNotNull e -> FEIsNotNull(traverse e)
@@ -1516,8 +1646,12 @@ let rec mapFieldExpr (mapper: FieldExprMapper<'e1, 'f1, 'e2, 'f2>) : FieldExpr<'
         | FEJsonArray vals -> FEJsonArray(Array.map traverse vals)
         | FEJsonObject obj -> FEJsonObject(Map.map (fun name -> traverse) obj)
         | FEFunc(name, args) -> FEFunc(name, Array.map traverse args)
-        | FEAggFunc(name, args) -> FEAggFunc(name, mapAggExpr traverse (mapper.PreAggregate args))
+        | FEWindowFunc(name, args, window) ->
+            FEWindowFunc(name, Array.map traverse args, mapWindowClause traverse window)
+        | FEAggFunc(name, args, filter) ->
+            FEAggFunc(name, mapAggExpr traverse (mapper.PreAggregate args), Option.map traverse filter)
         | FESubquery query -> FESubquery(mapper.Query query)
+        | FEExists query -> FEExists(mapper.Query query)
         | FEInheritedFrom(f, nam) ->
             let ref = mapper.FieldReference f
             FEInheritedFrom(ref, mapper.SubEntity SECInheritedFrom ref nam)
@@ -1556,9 +1690,68 @@ let mapTaskAggExpr
     (func: FieldExpr<'e1, 'f1> -> Task<FieldExpr<'e2, 'f2>>)
     : AggExpr<'e1, 'f1> -> Task<AggExpr<'e2, 'f2>> =
     function
-    | AEAll exprs -> Task.map AEAll (Array.mapTask func exprs)
-    | AEDistinct expr -> Task.map AEDistinct (func expr)
+    | AEAll(exprs, orderBy) ->
+        task {
+            let! newExprs = Array.mapTask func exprs
+
+            let mapOrderCol (col: WindowOrderColumn<'e1, 'f1>) =
+                task {
+                    let! expr = func col.Expr
+
+                    return
+                        ({ Expr = expr
+                           Order = col.Order
+                           Nulls = col.Nulls }
+                        : WindowOrderColumn<'e2, 'f2>)
+                }
+
+            let! newOrderBy = Array.mapTask mapOrderCol orderBy
+            return AEAll(newExprs, newOrderBy)
+        }
+    | AEDistinct(expr, orderBy) ->
+        task {
+            let! newExpr = func expr
+
+            let mapOrderCol (col: WindowOrderColumn<'e1, 'f1>) =
+                task {
+                    let! orderExpr = func col.Expr
+
+                    return
+                        ({ Expr = orderExpr
+                           Order = col.Order
+                           Nulls = col.Nulls }
+                        : WindowOrderColumn<'e2, 'f2>)
+                }
+
+            let! newOrderBy = Array.mapTask mapOrderCol orderBy
+            return AEDistinct(newExpr, newOrderBy)
+        }
     | AEStar -> Task.result AEStar
+
+let mapTaskWindowClause
+    (fieldFunc: FieldExpr<'e1, 'f1> -> Task<FieldExpr<'e2, 'f2>>)
+    : WindowClause<'e1, 'f1> -> Task<WindowClause<'e2, 'f2>> =
+    fun wnd ->
+        task {
+            let! partitionBy = Array.mapTask fieldFunc wnd.PartitionBy
+
+            let mapOrderCol (col: WindowOrderColumn<'e1, 'f1>) =
+                task {
+                    let! expr = fieldFunc col.Expr
+
+                    return
+                        ({ Expr = expr
+                           Order = col.Order
+                           Nulls = col.Nulls }
+                        : WindowOrderColumn<'e2, 'f2>)
+                }
+
+            let! orderBy = Array.mapTask mapOrderCol wnd.OrderBy
+
+            return
+                { PartitionBy = partitionBy
+                  OrderBy = orderBy }
+        }
 
 let mapTaskScalarFieldType (func: 'e1 -> Task<'e2>) : ScalarFieldType<'e1> -> Task<ScalarFieldType<'e2>> =
     function
@@ -1601,8 +1794,13 @@ let mapTaskFieldExpr
         | FENotIn(e, vals) -> Task.map2 (curry FENotIn) (traverse e) (Array.mapTask traverse vals)
         | FEInQuery(e, query) -> Task.map2 (curry FEInQuery) (traverse e) (mapper.Query query)
         | FENotInQuery(e, query) -> Task.map2 (curry FENotInQuery) (traverse e) (mapper.Query query)
+        | FEBetween(e, lo, hi) ->
+            Task.map3 (fun e lo hi -> FEBetween(e, lo, hi)) (traverse e) (traverse lo) (traverse hi)
+        | FENotBetween(e, lo, hi) ->
+            Task.map3 (fun e lo hi -> FENotBetween(e, lo, hi)) (traverse e) (traverse lo) (traverse hi)
         | FEAny(e, op, arr) -> Task.map2 (fun e arr -> FEAny(e, op, arr)) (traverse e) (traverse arr)
         | FEAll(e, op, arr) -> Task.map2 (fun e arr -> FEAll(e, op, arr)) (traverse e) (traverse arr)
+        | FEArrayIndex(arr, idx) -> Task.map2 (curry FEArrayIndex) (traverse arr) (traverse idx)
         | FECast(e, typ) ->
             Task.map2 (fun e typ -> FECast(e, typ)) (traverse e) (mapTaskFieldType mapper.EntityReference typ)
         | FEIsNull e -> Task.map FEIsNull (traverse e)
@@ -1628,12 +1826,21 @@ let mapTaskFieldExpr
         | FEJsonArray vals -> Task.map FEJsonArray (Array.mapTask traverse vals)
         | FEJsonObject obj -> Task.map FEJsonObject (Map.mapTask (fun name -> traverse) obj)
         | FEFunc(name, args) -> Task.map (fun x -> FEFunc(name, x)) (Array.mapTask traverse args)
-        | FEAggFunc(name, args) ->
+        | FEWindowFunc(name, args, window) ->
+            task {
+                let! newArgs = Array.mapTask traverse args
+                let! newWindow = mapTaskWindowClause traverse window
+                return FEWindowFunc(name, newArgs, newWindow)
+            }
+        | FEAggFunc(name, args, filter) ->
             task {
                 let! args1 = mapper.PreAggregate args
-                return! Task.map (fun x -> FEAggFunc(name, x)) (mapTaskAggExpr traverse args1)
+                let! newArgs = mapTaskAggExpr traverse args1
+                let! newFilter = Option.mapTask traverse filter
+                return FEAggFunc(name, newArgs, newFilter)
             }
         | FESubquery query -> Task.map FESubquery (mapper.Query query)
+        | FEExists query -> Task.map FEExists (mapper.Query query)
         | FEInheritedFrom(f, nam) ->
             task {
                 let! field = mapper.FieldReference f
@@ -1687,9 +1894,18 @@ let iterFieldType (func: 'e1 -> unit) : FieldType<'e1> -> unit =
 
 let iterAggExpr (func: FieldExpr<'e, 'f> -> unit) : AggExpr<'e, 'f> -> unit =
     function
-    | AEAll exprs -> Array.iter func exprs
-    | AEDistinct expr -> func expr
+    | AEAll(exprs, orderBy) ->
+        Array.iter func exprs
+        Array.iter (fun (col: WindowOrderColumn<'e, 'f>) -> func col.Expr) orderBy
+    | AEDistinct(expr, orderBy) ->
+        func expr
+        Array.iter (fun (col: WindowOrderColumn<'e, 'f>) -> func col.Expr) orderBy
     | AEStar -> ()
+
+let iterWindowClause (func: FieldExpr<'e, 'f> -> unit) : WindowClause<'e, 'f> -> unit =
+    fun wnd ->
+        Array.iter func wnd.PartitionBy
+        Array.iter (fun (col: WindowOrderColumn<'e, 'f>) -> func col.Expr) wnd.OrderBy
 
 let iterFieldExpr (mapper: FieldExprIter<'e, 'f>) : FieldExpr<'e, 'f> -> unit =
     let rec traverse =
@@ -1732,12 +1948,23 @@ let iterFieldExpr (mapper: FieldExprIter<'e, 'f>) : FieldExpr<'e, 'f> -> unit =
         | FENotInQuery(e, query) ->
             traverse e
             mapper.Query query
+        | FEBetween(e, lo, hi) ->
+            traverse e
+            traverse lo
+            traverse hi
+        | FENotBetween(e, lo, hi) ->
+            traverse e
+            traverse lo
+            traverse hi
         | FEAny(e, op, arr) ->
             traverse e
             traverse arr
         | FEAll(e, op, arr) ->
             traverse e
             traverse arr
+        | FEArrayIndex(arr, idx) ->
+            traverse arr
+            traverse idx
         | FECast(e, typ) ->
             iterFieldType mapper.EntityReference typ
             traverse e
@@ -1764,10 +1991,15 @@ let iterFieldExpr (mapper: FieldExprIter<'e, 'f>) : FieldExpr<'e, 'f> -> unit =
         | FEJsonArray vals -> Array.iter traverse vals
         | FEJsonObject obj -> Map.iter (fun name -> traverse) obj
         | FEFunc(name, args) -> Array.iter traverse args
-        | FEAggFunc(name, args) ->
+        | FEWindowFunc(name, args, window) ->
+            Array.iter traverse args
+            iterWindowClause traverse window
+        | FEAggFunc(name, args, filter) ->
             mapper.Aggregate args
             iterAggExpr traverse args
+            Option.iter traverse filter
         | FESubquery query -> mapper.Query query
+        | FEExists query -> mapper.Query query
         | FEInheritedFrom(f, nam) ->
             mapper.FieldReference f
             mapper.SubEntity SECInheritedFrom f nam
@@ -2076,6 +2308,7 @@ let requiredArgument (argType: FieldType<'te>) : Argument<'te, 'e, 'f> =
 let globalArgumentTypes: Map<ArgumentName, ResolvedArgument> =
     Map.ofSeq
         [ (OzmaQLName "lang", requiredArgument (FTScalar SFTString))
+          (OzmaQLName "theme", requiredArgument (FTScalar SFTString))
           (OzmaQLName "user", requiredArgument (FTScalar SFTString))
           (OzmaQLName "user_id",
            requiredArgument (FTScalar(SFTReference({ Schema = funSchema; Name = funUsers }, None))))
@@ -2170,6 +2403,7 @@ let resolvedRefFieldExpr (ref: 'f) : FieldExpr<'e, BoundRef<LinkedRef<'f>>> =
 let emptySingleSelectExpr: SingleSelectExpr<'e, 'f> =
     { Attributes = Map.empty
       Results = [||]
+      Distinct = false
       From = None
       Where = None
       GroupBy = [||]

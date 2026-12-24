@@ -40,6 +40,7 @@ open OzmaDB.Operations.Command
 module SQL = OzmaDB.SQL.AST
 module SQL = OzmaDB.SQL.DDL
 module SQL = OzmaDB.SQL.Query
+module SQL = OzmaDB.SQL.Typecheck
 
 [<SerializeAsObject("error")>]
 type GenericErrorInfo =
@@ -101,6 +102,10 @@ type IContext =
     inherit IDisposable
     inherit IAsyncDisposable
 
+    abstract member Realtime: Realtime.Feed
+    abstract member RealtimeCheckpoint: Realtime.Checkpoint
+    abstract member SchemaVersion: int
+    abstract member Changes: OzmaDB.Operations.Changes.ChangeSet
     abstract member Transaction: DatabaseTransaction
     abstract member Preload: Preload
     abstract member TransactionId: int
@@ -114,15 +119,21 @@ type IContext =
     abstract member DefaultAttrs: MergedDefaultAttributes
     abstract member Triggers: MergedTriggers
     abstract member Domains: LayoutDomains
+    abstract member PgFunctions: SQL.PgFunctions
 
     abstract member CancellationToken: CancellationToken with get, set
     // Cancellation token that is used to commit all changes.
     // Expected to be cancelled at the same time or after the primary cancellation token.
     // Its purpose is to allow long migrations without bumping max request time for users.
     abstract member CommitCancellationToken: CancellationToken with get, set
+    // Set when something that a rollback does not undo has happened, for example an HTTP POST from JavaScript.
+    // Such work must not be silently retried from scratch.
+    abstract member HasExternalEffects: bool with get, set
 
     abstract member SetForceAllowBroken: unit -> unit
     abstract member ScheduleMigration: unit -> unit
+    // Validates the scheduled migration without committing it or touching the cached state.
+    abstract member ValidateMigration: DryRunMode -> Task<MigrationValidation>
     abstract member ScheduleBeforeCommit: string -> (Layout -> Task<Result<unit, GenericErrorInfo>>) -> unit
     abstract member Commit: unit -> Task<Result<unit, GenericErrorInfo>>
     abstract member CheckIntegrity: unit -> Task
@@ -133,6 +144,9 @@ type IContext =
     abstract member SetAPI: IOzmaDBAPI -> unit
     abstract member FindAction: ActionRef -> Result<ActionScript, exn> option
     abstract member FindTrigger: TriggerRef -> PreparedTrigger option
+    // Apply a role's permissions to a compiled user view, reusing a previously computed result
+    // when the same view has already been restricted for the same role.
+    abstract member GetRoleView: CompiledViewExpr -> ResolvedRoleRef -> ResolvedRole -> CompiledViewExpr
 
 [<NoEquality; NoComparison>]
 type RoleInfo =
@@ -164,7 +178,8 @@ type RequestUser =
 type RequestUserInfo =
     { Saved: RequestUser
       Effective: RequestUser
-      Language: string }
+      Language: string
+      Theme: string }
 
 [<SerializeAsObject("type")>]
 type EventSource =
@@ -264,6 +279,8 @@ type IRequestContext =
     abstract Source: EventSource with get
     abstract Quota: RequestQuota with get
     abstract Logger: ILogger with get
+    // Set for `/introspection/dry_run`: outbound HTTP is refused and out-of-transaction events are dropped.
+    abstract IsDryRun: bool with get, set
 
     abstract member WriteEvent: (EventEntry -> unit) -> unit
     abstract member WriteEventSync: (EventEntry -> unit) -> Task
@@ -352,8 +369,13 @@ type ExecutedViewExpr =
 
 [<NoEquality; NoComparison>]
 type UserViewEntriesResponse =
-    { Info: UserViewInfo
-      Result: ExecutedViewExpr }
+    { Realtime: Realtime.Snapshot
+      Info: UserViewInfo
+      Result: ExecutedViewExpr
+      // Set when the view uses `request_lines_number()` but the client asked to defer counting;
+      // attributes are returned with a `NULL` count and the client is expected to fetch it separately.
+      [<DataMember(EmitDefaultValue = false)>]
+      DeferredRequestLinesNumber: bool }
 
     member this.ShouldLog = false
     member this.Details = Map.empty
@@ -364,7 +386,8 @@ type UserViewEntriesResponse =
 
 [<NoEquality; NoComparison>]
 type UserViewInfoResponse =
-    { Info: UserViewInfo
+    { Realtime: Realtime.Snapshot
+      Info: UserViewInfo
       ConstAttributes: ExecutedAttributesMap
       ConstColumnAttributes: ExecutedAttributesMap[]
       ConstArgumentAttributes: Map<ArgumentName, ExecutedAttributesMap> }
@@ -384,13 +407,16 @@ type UserViewFlags =
       [<DataMember(EmitDefaultValue = false)>]
       NoTracking: bool
       [<DataMember(EmitDefaultValue = false)>]
-      NoPuns: bool }
+      NoPuns: bool
+      [<DataMember(EmitDefaultValue = false)>]
+      DeferRequestLinesNumber: bool }
 
 let emptyUserViewFlags =
     { ForceRecompile = false
       NoAttributes = false
       NoTracking = false
-      NoPuns = false }
+      NoPuns = false
+      DeferRequestLinesNumber = false }
     : UserViewFlags
 
 type UserViewInfoRequest =
@@ -418,10 +444,31 @@ type UserViewRequest =
       [<DataMember(EmitDefaultValue = false)>]
       Flags: UserViewFlags option }
 
+// The index stays inside the server. Positions refer to the last acknowledged page.
+[<NoEquality; NoComparison>]
+type RealtimePage =
+    { Keys: SQL.Value[]
+      Positions: Collections.Generic.IReadOnlyDictionary<SQL.Value, int>
+      Total: int option }
+
+[<NoEquality; NoComparison>]
+type RealtimeDelta = { Destinations: int[]; Moves: int[][] }
+
+[<NoEquality; NoComparison>]
+type RealtimeView =
+    { Entries: UserViewEntriesResponse
+      Page: RealtimePage option
+      Delta: RealtimeDelta option }
+
 type IUserViewsAPI =
     abstract member GetUserViewInfo: UserViewInfoRequest -> Task<Result<UserViewInfoResponse, UserViewErrorInfo>>
     abstract member GetUserViewExplain: UserViewExplainRequest -> Task<Result<ExplainedViewExpr, UserViewErrorInfo>>
     abstract member GetUserView: UserViewRequest -> Task<Result<UserViewEntriesResponse, UserViewErrorInfo>>
+
+    abstract member GetRealtimeView:
+        UserViewRequest ->
+        (Realtime.Snapshot * RealtimePage option) option ->
+            Task<Result<RealtimeView, UserViewErrorInfo>>
 
 [<SerializeAsObject("error")>]
 type EntityErrorInfo =
@@ -797,12 +844,46 @@ type RunActionRequest =
       [<DataMember(EmitDefaultValue = false)>]
       Args: JObject option }
 
+module ActionFinishStatus =
+    [<Literal>]
+    let Success = "success"
+
+    [<Literal>]
+    let Warning = "warning"
+
+    [<Literal>]
+    let Error = "error"
+
+[<NoEquality; NoComparison>]
+type ActionFinishInfo =
+    { Status: string // "success" | "warning" | "error"
+      UserData: JToken option
+      Message: string option }
+
+    member this.IsSuccess = this.Status = ActionFinishStatus.Success
+
 [<NoEquality; NoComparison>]
 type ActionResponse =
-    { Result: JObject option }
+    { Result: JObject option
+      FinishInfo: ActionFinishInfo option }
 
-    member this.ShouldLog = false
-    member this.Details = Map.empty
+    // Successful runs are far too noisy to keep, but an action that finished
+    // with a warning or an error is exactly what one needs in the event log
+    // when a user reports a toast nobody can account for afterwards.
+    member this.ShouldLog =
+        match this.FinishInfo with
+        | Some info -> not info.IsSuccess
+        | None -> false
+
+    member this.Details =
+        match this.FinishInfo with
+        | Some info when not info.IsSuccess ->
+            let details = Map.singleton "status" (JToken.op_Implicit info.Status: JToken)
+
+            match info.Message with
+            | Some message -> Map.add "message" (JToken.op_Implicit message: JToken) details
+            | None -> details
+        | _ -> Map.empty
 
     interface ILoggableResponse with
         member this.ShouldLog = this.ShouldLog
@@ -949,6 +1030,242 @@ type IDomainsAPI =
     abstract member GetDomainValues: GetDomainValuesRequest -> Task<Result<DomainValuesResponse, DomainErrorInfo>>
     abstract member GetDomainExplain: GetDomainExplainRequest -> Task<Result<ExplainedQuery, DomainErrorInfo>>
 
+type ValidateQueryRequest =
+    { Query: string
+      [<DataMember(EmitDefaultValue = false)>]
+      HomeSchema: SchemaName option }
+
+type ValidateErrorKind =
+    | [<CaseKey("parse")>] VEKParse
+    | [<CaseKey("resolve")>] VEKResolve
+    | [<CaseKey("compile")>] VEKCompile
+    | [<CaseKey("syntax")>] VEKSyntax
+    | [<CaseKey("migration")>] VEKMigration
+    | [<CaseKey("migration_conflict")>] VEKMigrationConflict
+    | [<CaseKey("lock_timeout")>] VEKLockTimeout
+    | [<CaseKey("timeout")>] VEKTimeout
+    | [<CaseKey("read_only")>] VEKReadOnly
+    | [<CaseKey("sql")>] VEKSql
+    | [<CaseKey("extension_missing")>] VEKExtensionMissing
+    | [<CaseKey("result_too_large")>] VEKResultTooLarge
+
+type ValidateErrorItem =
+    { Message: string
+      Kind: ValidateErrorKind
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Line: int option
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Column: int option
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Path: string option }
+
+type DryRunMode =
+    // Resolve everything without executing DDL or user view queries.
+    | DRPlan
+    // Also apply DDL and run user views, like a real migration, but never commit.
+    | DRFull
+
+type MigrationValidation =
+    { Ok: bool
+      Errors: ValidateErrorItem list
+      Ddl: string list
+      BrokenObjects: string list }
+
+type ValidateColumn =
+    { Name: string
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      ValueType: string option }
+
+type ValidateArgument =
+    { Name: string
+      ArgType: string
+      Optional: bool }
+
+// Absent values are sent as explicit `null`s, overriding the global `NullValueHandling.Ignore`.
+[<NoEquality; NoComparison>]
+type ValidateResult =
+    { Ok: bool
+      Errors: ValidateErrorItem[]
+      Columns: ValidateColumn[]
+      Arguments: ValidateArgument[]
+      // Schema -> entity -> sorted field names.
+      Used: Map<string, Map<string, string[]>>
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Sql: string option }
+
+type SchemaEntitySummary =
+    { Name: string
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Parent: string option
+      IsAbstract: bool
+      IsFrozen: bool }
+
+type SchemaSummary =
+    { Schema: string
+      Entities: SchemaEntitySummary[] }
+
+type EntityColumnField =
+    { Name: string
+      Type: string
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Default: string option
+      IsNullable: bool
+      IsImmutable: bool
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      InheritedFrom: string option }
+
+// `Expression` is the stored source text, `ResolvedExpression` its resolved rendering.
+type EntityComputedField =
+    { Name: string
+      Expression: string
+      IsVirtual: bool
+      IsMaterialized: bool
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      InheritedFrom: string option
+      IsBroken: bool
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Error: string option
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      ResolvedExpression: string option }
+
+type EntityCheckConstraint =
+    { Name: string
+      Expression: string
+      ResolvedExpression: string }
+
+type EntityUniqueConstraint = { Name: string; Columns: string[] }
+
+type EntityIndex =
+    { Name: string
+      Expressions: string[]
+      IsUnique: bool }
+
+type EntityReference = { Field: string; Target: string }
+
+type EntityDetails =
+    { Name: string
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Parent: string option
+      Children: string[]
+      MainField: string
+      ColumnFields: EntityColumnField[]
+      ComputedFields: EntityComputedField[]
+      CheckConstraints: EntityCheckConstraint[]
+      UniqueConstraints: EntityUniqueConstraint[]
+      Indexes: EntityIndex[]
+      References: EntityReference[] }
+
+type DependencyItem =
+    { Kind: string
+      Schema: string
+      Name: string
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Entity: string option
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Detail: string option
+      Confidence: string }
+
+type DependenciesResult = { Ok: bool; Items: DependencyItem[] }
+
+type DependenciesError =
+    | DEEntityNotFound
+    | DEFieldNotFound
+
+// Search `kinds` parameter value -> kind of the reported matches.
+let searchKinds =
+    Map.ofList
+        [ ("actions", "action")
+          ("triggers", "trigger")
+          ("modules", "module")
+          ("user_views", "user_view")
+          ("computed_fields", "computed_field")
+          ("check_constraints", "check_constraint")
+          ("role_rules", "role_rule") ]
+
+type SearchRequest =
+    { Query: string
+      IsRegex: bool
+      CaseSensitive: bool
+      Kinds: string[]
+      Limit: int }
+
+type SearchMatch =
+    { Kind: string
+      Schema: string
+      Name: string
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Entity: string option
+      // Rule part ("select", "update", "delete", "check") for role rules.
+      [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
+      Part: string option
+      Line: int
+      Column: int
+      Excerpt: string }
+
+type SearchError = { Kind: string; Message: string }
+
+type SearchResult =
+    { Ok: bool
+      Errors: SearchError[]
+      Truncated: bool
+      Matches: SearchMatch[] }
+
+// Accepted `kind` values of a code check; all of them are loaded as ES modules.
+let codeCheckKinds = set [ "action"; "trigger"; "module" ]
+
+type CodeCheckRequest = { Kind: string; Source: string }
+
+type CodeCheckResult =
+    { Ok: bool
+      Errors: ValidateErrorItem[]
+      Warnings: string[] }
+
+type SqlParam =
+    | SPString of string
+    | SPInt of int64
+    | SPDecimal of decimal
+    | SPBool of bool
+    | SPNull
+
+type SqlQueryRequest =
+    { Sql: string
+      Params: SqlParam[]
+      TimeoutMs: int
+      MaxRows: int }
+
+type SqlColumn =
+    { Name: string
+      PgType: string
+      // `Some true` when some json/jsonb values of the column are returned as strings because of their size.
+      [<DataMember(EmitDefaultValue = false)>]
+      JsonAsText: bool option }
+
+[<NoEquality; NoComparison>]
+type SqlQueryResult =
+    { Ok: bool
+      Errors: ValidateErrorItem[]
+      Columns: SqlColumn[]
+      Rows: JToken[][]
+      Truncated: bool }
+
+type RunSqlError =
+    // dblink/postgres_fdw open separate read-write connections, and privileged roles can bypass read-only.
+    | RSEUnsafeDatabase
+
+type IIntrospectionAPI =
+    abstract member ValidateQuery: ValidateQueryRequest -> Task<ValidateResult>
+    abstract member GetSchemas: unit -> Task<SchemaSummary[]>
+    abstract member GetEntity: ResolvedEntityRef -> Task<EntityDetails option>
+
+    abstract member GetDependencies:
+        ResolvedEntityRef -> FieldName option -> Task<Result<DependenciesResult, DependenciesError>>
+
+    abstract member Search: SearchRequest -> Task<SearchResult>
+    abstract member CheckCode: CodeCheckRequest -> Task<CodeCheckResult>
+    abstract member RunSql: SqlQueryRequest -> Task<Result<SqlQueryResult, RunSqlError>>
+    // `None` for an unknown report.
+    abstract member PgReport: string -> Task<SqlQueryResult option>
+
 type IOzmaDBAPI =
     abstract member Request: IRequestContext
     abstract member UserViews: IUserViewsAPI
@@ -957,6 +1274,7 @@ type IOzmaDBAPI =
     abstract member Actions: IActionsAPI
     abstract member Permissions: IPermissionsAPI
     abstract member Domains: IDomainsAPI
+    abstract member Introspection: IIntrospectionAPI
 
 let dummyOzmaDBAPI =
     { new IOzmaDBAPI with
@@ -966,7 +1284,8 @@ let dummyOzmaDBAPI =
         member this.SaveRestore = failwith "Attempted to access dummy API"
         member this.Actions = failwith "Attempted to access dummy API"
         member this.Permissions = failwith "Attempted to access dummy API"
-        member this.Domains = failwith "Attempted to access dummy API" }
+        member this.Domains = failwith "Attempted to access dummy API"
+        member this.Introspection = failwith "Attempted to access dummy API" }
 
 type EmptyRequest =
     new() = { }

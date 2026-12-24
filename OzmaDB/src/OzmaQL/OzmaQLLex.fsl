@@ -111,6 +111,7 @@ and tokenizeOzmaQL = parse
     | "-"    { Parse.MINUS }
     | "*"    { Parse.MULTIPLY }
     | "/"    { Parse.DIVIDE }
+    | "%"    { Parse.MOD }
     | "&"    { Parse.AMPERSAND }
     | "->>"  { Parse.DOUBLE_ARROW }
     | ".@"   { Parse.GET_FIELD_ATTR }
@@ -127,10 +128,13 @@ and tokenizeOzmaQL = parse
     | r i g h t               { Parse.RIGHT }
     | i n n e r               { Parse.INNER }
     | o u t e r               { Parse.OUTER }
+    | c r o s s               { Parse.CROSS }
     | j o i n                 { Parse.JOIN }
     | o n                     { Parse.ON }
     | o r d e r               { Parse.ORDER }
     | b y                     { Parse.BY }
+    | o v e r                 { Parse.OVER }
+    | p a r t i t i o n       { Parse.PARTITION }
     | a s                     { Parse.AS }
     | a s c                   { Parse.ASC }
     | d e s c                 { Parse.DESC }
@@ -140,6 +144,7 @@ and tokenizeOzmaQL = parse
     | i l i k e               { Parse.ILIKE }
     | s i m i l a r           { Parse.SIMILAR }
     | i n                     { Parse.IN }
+    | b e t w e e n           { Parse.BETWEEN }
     | i s                     { Parse.IS }
     | t o                     { Parse.TO }
     | n o t                   { Parse.NOT }
@@ -190,9 +195,11 @@ and tokenizeOzmaQL = parse
     | p e r                   { Parse.PER }
     | r o w                   { Parse.ROW }
     | i n t e r n a l         { Parse.INTERNAL }
+    | e x i s t s             { Parse.EXISTS }
     | d o m a i n             { Parse.DOMAIN }
     | f i e l d               { Parse.FIELD }
     | t y p e                 { Parse.TYPE }
+    | f i l t e r             { Parse.FILTER }
 
     // Types
     | i n t             { Parse.INT_TYPE }

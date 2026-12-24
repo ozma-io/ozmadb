@@ -127,14 +127,19 @@ let private castLocalExpr: ValueExpr -> ValueExpr =
         | VENotIn(e, vals) -> VENotIn(traverse e, Array.map traverse vals)
         | VEAny(e, op, arr) -> VEAny(traverse e, op, traverse arr)
         | VEAll(e, op, arr) -> VEAll(traverse e, op, traverse arr)
+        | VEArrayIndex(arr, idx) -> VEArrayIndex(traverse arr, traverse idx)
+        | VEBetween(e, lo, hi) -> VEBetween(traverse e, traverse lo, traverse hi)
+        | VENotBetween(e, lo, hi) -> VENotBetween(traverse e, traverse lo, traverse hi)
         | VEInQuery(e, query) -> raisef SQLMetaException "Invalid subquery in local expression: %O" query
         | VENotInQuery(e, query) -> raisef SQLMetaException "Invalid subquery in local expression: %O" query
         | VEFunc(name, args) -> VEFunc(name, Array.map traverse args)
+        | VEWindowFunc(name, args, _) -> raisef SQLMetaException "Invalid window function in local expression: %O" name
         | VESpecialFunc(name, args) -> VESpecialFunc(name, Array.map traverse args)
-        | VEAggFunc(name, args) -> raisef SQLMetaException "Invalid aggregate function in local expression: %O" name
+        | VEAggFunc(name, args, _) -> raisef SQLMetaException "Invalid aggregate function in local expression: %O" name
         | VECase(es, els) ->
             VECase(Array.map (fun (cond, e) -> (traverse cond, traverse e)) es, Option.map traverse els)
         | VEArray vals -> VEArray(Array.map traverse vals)
+        | VEExists query -> raisef SQLMetaException "Invalid EXISTS subquery in local expression: %O" query
         | VESubquery query -> raisef SQLMetaException "Invalid subquery in local expression: %O" query
 
     traverse
@@ -317,31 +322,32 @@ let private makeUnconstrainedTableMeta (cl: Class) : TableName * HalfTableMeta =
 let private makeSequenceMeta (cl: Class) : SequenceName * RelationMeta =
     (SQLName cl.RelName, OMSequence Set.empty)
 
-let private makeFunctionMeta (proc: Proc) : FunctionName * Map<FunctionSignature, FunctionDefinition> =
+let private makeFunctionMeta (proc: Proc) : (FunctionName * Map<FunctionSignature, FunctionDefinition>) option =
     try
+        // We currently don't have argument type metadata in PgCatalog. Ignore overloaded/arg functions
+        // here instead of failing the whole schema introspection.
         if proc.ProNArgs <> 0s then
-            raisef SQLMetaException "Function with arguments is not supported"
+            None
+        elif proc.ProRetSet then
+            None
+        else
+            let behaviour =
+                match proc.ProVolatile with
+                | 'i' -> FBImmutable
+                | 's' -> FBStable
+                | 'v' -> FBVolatile
+                | _ -> raisef SQLMetaException "Unknown volatile specifier %c" proc.ProVolatile
 
-        if proc.ProRetSet then
-            raisef SQLMetaException "Function which return tables are not supported"
+            let signature = [||]
 
-        let behaviour =
-            match proc.ProVolatile with
-            | 'i' -> FBImmutable
-            | 's' -> FBStable
-            | 'v' -> FBVolatile
-            | _ -> raisef SQLMetaException "Unknown volatile specifier %c" proc.ProVolatile
+            let def =
+                { Arguments = [||]
+                  ReturnValue = FRValue <| SQLRawString proc.RetType.TypName
+                  Behaviour = behaviour
+                  Language = SQLName proc.Language.LanName
+                  Definition = proc.ProSrc }
 
-        let signature = [||]
-
-        let def =
-            { Arguments = [||]
-              ReturnValue = FRValue <| SQLRawString proc.RetType.TypName
-              Behaviour = behaviour
-              Language = SQLName proc.Language.LanName
-              Definition = proc.ProSrc }
-
-        (SQLName proc.ProName, Map.singleton signature def)
+            Some(SQLName proc.ProName, Map.singleton signature def)
     with e ->
         raisefWithInner SQLMetaException e "In function %s" proc.ProName
 
@@ -364,7 +370,7 @@ let private makeUnconstrainedSchemaMeta (ns: Namespace) : SchemaName * PgSchemaM
         let functions =
             ns.Procs
             |> Seq.ofObj
-            |> Seq.map makeFunctionMeta
+            |> Seq.choose makeFunctionMeta
             |> Map.ofSeqWith (fun name -> Map.unionUnique)
             |> Map.map (fun name overloads -> (Set.empty, overloads))
 

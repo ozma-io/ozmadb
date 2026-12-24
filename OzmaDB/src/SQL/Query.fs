@@ -3,6 +3,7 @@ module OzmaDB.SQL.Query
 open System
 open System.Linq
 open System.Collections.Generic
+open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
 open System.Runtime.Serialization
@@ -45,7 +46,7 @@ let (|IsConcurrentUpdateException|_|) (e: exn) = getConcurrentUpdateException e
 
 type ExprParameters = Map<int, Value>
 
-let private parseType typeStr =
+let private parseTypeUncached typeStr =
     match parse tokenizeSQL valueType typeStr with
     | Ok valType ->
         let coerceType typeName =
@@ -55,6 +56,19 @@ let private parseType typeStr =
 
         mapValueType coerceType valType
     | Error msg -> raisef QueryException "Cannot parse database type: %s" msg
+
+// Parsing a type name runs the full SQL lexer and parser, but the set of names
+// PostgreSQL reports back is tiny and fixed, so memoize it.
+let private parsedTypes = ConcurrentDictionary<string, SimpleValueType>()
+
+let private parseType (typeStr: string) : SimpleValueType =
+    match parsedTypes.TryGetValue typeStr with
+    | (true, typ) -> typ
+    | (false, _) ->
+        // Not using GetOrAdd because the factory may raise, and we don't want to cache failures.
+        let typ = parseTypeUncached typeStr
+        parsedTypes.[typeStr] <- typ
+        typ
 
 let private convertInt: obj -> int option =
     function
@@ -187,7 +201,12 @@ let private npgsqlValue: Value -> NpgsqlDbType option * obj =
 type QueryConnection(loggerFactory: ILoggerFactory, connection: NpgsqlConnection) =
     let logger = loggerFactory.CreateLogger<QueryConnection>()
 
-    let withCommand (queryStr: string) (pars: ExprParameters) (runFunc: NpgsqlCommand -> Task<'a>) : Task<'a> =
+    let withCommand
+        (kind: string)
+        (queryStr: string)
+        (pars: ExprParameters)
+        (runFunc: NpgsqlCommand -> Task<'a>)
+        : Task<'a> =
         task {
             use command = new NpgsqlCommand(queryStr, connection)
 
@@ -196,10 +215,11 @@ type QueryConnection(loggerFactory: ILoggerFactory, connection: NpgsqlConnection
                 | (None, obj) -> ignore <| command.Parameters.AddWithValue(name.ToString(), obj)
                 | (Some typ, obj) -> ignore <| command.Parameters.AddWithValue(name.ToString(), typ, obj)
 
-            logger.LogInformation("Executing query with args {args}: {query}", pars, queryStr)
+            if logger.IsEnabled(LogLevel.Debug) then
+                logger.LogDebug("Executing query with args {args}: {query}", pars, queryStr)
 
             try
-                return! runFunc command
+                return! OzmaDB.Metrics.measureSqlTask kind (fun () -> runFunc command)
             with
             // 40001: could not serialize access due to concurrent update
             | :? PostgresException as e when e.SqlState = "40001" ->
@@ -229,7 +249,7 @@ type QueryConnection(loggerFactory: ILoggerFactory, connection: NpgsqlConnection
         (pars: ExprParameters)
         (cancellationToken: CancellationToken)
         : Task<int> =
-        withCommand queryStr pars
+        withCommand "nonquery" queryStr pars
         <| fun command -> command.ExecuteNonQueryAsync(cancellationToken)
 
     member this.ExecuteValueQuery
@@ -249,7 +269,7 @@ type QueryConnection(loggerFactory: ILoggerFactory, connection: NpgsqlConnection
         (pars: ExprParameters)
         (cancellationToken: CancellationToken)
         : Task<(SQLName * SimpleValueType * Value)[] option> =
-        withCommand queryStr pars
+        withCommand "row" queryStr pars
         <| fun command ->
             task {
                 use! reader = command.ExecuteReaderAsync(cancellationToken)
@@ -258,10 +278,15 @@ type QueryConnection(loggerFactory: ILoggerFactory, connection: NpgsqlConnection
                 if not hasRow0 then
                     return None
                 else
+                    // Names and types are the same for every row, so resolve them once.
+                    let columns =
+                        Array.init reader.FieldCount (fun i ->
+                            (SQLName <| reader.GetName(i), parseType (reader.GetDataTypeName(i))))
+
                     let getValue i =
+                        let (name, typ) = columns.[i]
+
                         try
-                            let name = SQLName <| reader.GetName(i)
-                            let typ = parseType (reader.GetDataTypeName(i))
                             let rawValue = reader.GetProviderSpecificValue(i)
                             let value = convertValue typ rawValue
                             (name, typ, value)
@@ -307,7 +332,7 @@ type QueryConnection(loggerFactory: ILoggerFactory, connection: NpgsqlConnection
         (cancellationToken: CancellationToken)
         (processFunc: (SQLName * SimpleValueType)[] -> IAsyncEnumerable<Value[]> -> Task<'a>)
         : Task<'a> =
-        withCommand queryStr pars
+        withCommand "query" queryStr pars
         <| fun command ->
             task {
                 use! reader = command.ExecuteReaderAsync(cancellationToken)
