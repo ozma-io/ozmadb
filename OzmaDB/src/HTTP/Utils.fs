@@ -226,13 +226,21 @@ type HttpJobResponse = HttpJobResponseHeader * JobDataWriter
 
 let private utf8EncodingWithoutBom = UTF8Encoding(false)
 
+// Responses are frequently large (thousands of rows), and the default `StreamWriter` buffer is
+// 1 KiB, which means a lot of small writes into the compression and socket streams below us.
+let private responseBufferSize = 32768
+
 // Convert that to async when we move to System.Text.Json
 let jsonJobDataWriter (response: 'a) : JobDataWriter =
     let writer (stream: Stream) (cancellationToken: CancellationToken) =
-        use streamWriter = new StreamWriter(stream, utf8EncodingWithoutBom, -1, true)
-        use jsonTextWriter = new JsonTextWriter(streamWriter)
-        let jsonSerializer = JsonSerializer.CreateDefault()
-        jsonSerializer.Serialize(jsonTextWriter, response)
+        OzmaDB.Metrics.measureStage "serialize"
+        <| fun () ->
+            use streamWriter =
+                new StreamWriter(stream, utf8EncodingWithoutBom, responseBufferSize, true)
+
+            use jsonTextWriter = new JsonTextWriter(streamWriter)
+            let jsonSerializer = JsonSerializer.CreateDefault()
+            jsonSerializer.Serialize(jsonTextWriter, response)
 
     JOSync writer
 
@@ -260,9 +268,37 @@ let inline commitAndReturn
     ([<InlineIfLambda>] getResult: unit -> HttpJobResponse)
     : Task<HttpJobResponse> =
     task {
-        match! api.Request.Context.Commit() with
-        | Error e -> return jobError e
-        | Ok() -> return getResult ()
+        // Migration conflicts are transient when multiple writers trigger layout migration.
+        // Retry commit a few times to hide these conflicts from clients.
+        let maxMigrationCommitRetries = 12
+        let baseDelayMs = 50
+
+        let isMigrationConflict =
+            function
+            | GECommit inner ->
+                match inner with
+                | :? GenericErrorInfo as e -> e = GEMigrationConflict
+                | _ -> false
+            | _ -> false
+
+        let mutable attempt = 0
+        let mutable ret: HttpJobResponse option = None
+
+        while Option.isNone ret do
+            let commitTask: Task<Result<unit, GenericErrorInfo>> = api.Request.Context.Commit()
+            let! commitRet = commitTask
+
+            match commitRet with
+            | Ok() -> ret <- Some(getResult ())
+            | Error e when attempt < maxMigrationCommitRetries && isMigrationConflict e ->
+                let maxJitter = 50
+                let jitter = Random.Shared.Next(maxJitter)
+                let delay = min 1000 ((baseDelayMs * (1 <<< attempt)) + jitter)
+                do! Task.Delay(delay, api.Request.Context.CancellationToken)
+                attempt <- attempt + 1
+            | Error e -> ret <- Some(jobError e)
+
+        return Option.get ret
     }
 
 let inline commitAndOk (api: IOzmaDBAPI) : Task<HttpJobResponse> =
@@ -315,6 +351,7 @@ type IInstance =
 
 type IInstancesSource =
     abstract member GetInstance: string -> CancellationToken -> Task<IInstance option>
+    abstract member GetAllInstances: CancellationToken -> Task<IInstance seq>
     abstract member SetExtraConnectionOptions: NpgsqlConnectionStringBuilder -> unit
     abstract member Region: string option
 
@@ -438,6 +475,16 @@ let private getLanguage (ctx: HttpContext) =
     match specifiedLang with
     | Some l -> l.Value.Value
     | None -> "en-US"
+
+let private getTheme (ctx: HttpContext) =
+    match ctx.GetQueryStringValue "__theme" with
+    | Ok theme when not <| String.IsNullOrWhiteSpace theme -> theme
+    | _ ->
+        match ctx.Request.Headers.TryGetValue("X-OzmaDB-Theme") with
+        | (true, values) when not <| Seq.isEmpty values ->
+            let theme = Seq.last values
+            if String.IsNullOrWhiteSpace theme then "default" else theme
+        | _ -> "default"
 
 let private rateExceeded msg = requestError (RIRateExceeded msg)
 
@@ -688,6 +735,7 @@ type HttpJobUtils
         (touchAccessedAt: bool)
         (ictx: InstanceContext)
         (language: string)
+        (theme: string)
         (f: IOzmaDBAPI -> Task<HttpJobResponse>)
         (cancellationToken: CancellationToken)
         : Task<HttpJobResponse> =
@@ -699,54 +747,93 @@ type HttpJobUtils
                 ictx.IsRoot
             )
 
-            try
-                use! dbCtx = getDbContext ictx
+            let maxConcurrentRetries = 10
+            let baseDelayMs = 100
+            let maxDelayMs = 2000
+            let mutable attempt = 0
+            let mutable result: HttpJobResponse option = None
+            let mutable lastCtx: IContext option = None
 
-                let proceed (cancellationToken: CancellationToken) =
-                    dbCtx.CancellationToken <- cancellationToken
+            while Option.isNone result do
+                try
+                    use! dbCtx = getDbContext ictx
+                    lastCtx <- Some dbCtx
+                    // The instance is disposed after the first touch.
+                    let touchAccessedAt = touchAccessedAt && attempt = 0
 
-                    task {
-                        let! rctx =
-                            RequestContext.Create
-                                { UserName = ictx.UserName
-                                  IsRoot = ictx.IsRoot
-                                  CanRead = ictx.CanRead
-                                  Language = language
-                                  Context = dbCtx
-                                  Quota =
-                                    { MaxUsers = ictx.Instance.MaxUsers
-                                      MaxSize = ictx.Instance.MaxSize } }
+                    let proceed (cancellationToken: CancellationToken) =
+                        dbCtx.CancellationToken <- cancellationToken
 
-                        if touchAccessedAt then
-                            let currTime = SystemClock.Instance.GetCurrentInstant()
+                        task {
+                            let! rctx =
+                                RequestContext.Create
+                                    { UserName = ictx.UserName
+                                      IsRoot = ictx.IsRoot
+                                      CanRead = ictx.CanRead
+                                      Language = language
+                                      Theme = theme
+                                      Context = dbCtx
+                                      Quota =
+                                        { MaxUsers = ictx.Instance.MaxUsers
+                                          MaxSize = ictx.Instance.MaxSize } }
 
-                            match ictx.Instance.AccessedAt with
-                            | Some prevTime when currTime - prevTime < randomAccessedAtLaxSpan () ->
-                                ictx.Instance.Dispose()
-                            | _ -> ictx.Instance.UpdateAccessedAtAndDispose currTime
+                            if touchAccessedAt then
+                                let currTime = SystemClock.Instance.GetCurrentInstant()
 
-                        return! f (OzmaDBAPI rctx)
-                    }
+                                match ictx.Instance.AccessedAt with
+                                | Some prevTime when currTime - prevTime < randomAccessedAtLaxSpan () ->
+                                    ictx.Instance.Dispose()
+                                | _ -> ictx.Instance.UpdateAccessedAtAndDispose currTime
 
-                return! limitRequestTime ictx.Instance proceed cancellationToken
-            with
-            | :? ConcurrentUpdateException as e ->
-                logger.LogError(e, "Concurrent update exception")
-                // We may want to retry here in future.
-                return jobError RIConcurrentUpdate
-            | :? DatabaseAccessDeniedException as e ->
-                logger.LogError(e, "Database access denied")
-                return jobError <| RIAccessDenied "Access denied"
-            | :? RequestStackOverflowException as topE ->
-                let allSources = findAllStackOverflowSources topE
+                            return! f (OzmaDBAPI rctx)
+                        }
 
-                let msg =
-                    allSources
-                    |> Seq.map (sprintf "in %O")
-                    |> String.concat "\n"
-                    |> sprintf "Stack depth exceeded:\n%s"
+                    let! res = limitRequestTime ictx.Instance proceed cancellationToken
+                    result <- Some res
+                with
+                | :? ConcurrentUpdateException as e ->
+                    let hasExternalEffects =
+                        lastCtx |> Option.exists (fun dbCtx -> dbCtx.HasExternalEffects)
 
-                return jobError <| RIOther msg
+                    if hasExternalEffects then
+                        logger.LogError(e, "Concurrent update exception; not retrying because of external side effects")
+                        result <- Some(jobError RIConcurrentUpdate)
+                    elif attempt >= maxConcurrentRetries then
+                        logger.LogError(e, "Concurrent update exception (giving up after {Attempt} retries)", attempt)
+                        result <- Some(jobError RIConcurrentUpdate)
+                    else
+                        // Full jitter: pick a uniformly random delay in [0, exp_backoff].
+                        // Decorrelates retries between concurrent transactions hitting the
+                        // same row (SSI conflicts on hot rows like integration.bot_stats),
+                        // so they stop colliding on every retry tick.
+                        let cap = min maxDelayMs (baseDelayMs * (1 <<< attempt))
+                        let delay = Random.Shared.Next(cap + 1)
+
+                        logger.LogWarning(
+                            e,
+                            "Concurrent update exception (attempt {Attempt}/{MaxRetries}), retrying in {Delay}ms",
+                            attempt + 1,
+                            maxConcurrentRetries,
+                            delay
+                        )
+
+                        do! Task.Delay(delay, cancellationToken)
+                        attempt <- attempt + 1
+                | :? DatabaseAccessDeniedException as e ->
+                    logger.LogError(e, "Database access denied")
+                    result <- Some(jobError <| RIAccessDenied "Access denied")
+                | :? RequestStackOverflowException as topE ->
+                    let allSources = findAllStackOverflowSources topE
+
+                    let msg =
+                        allSources
+                        |> Seq.map (sprintf "in %O")
+                        |> String.concat "\n"
+                        |> sprintf "Stack depth exceeded:\n%s"
+
+                    result <- Some(jobError <| RIOther msg)
+
+            return Option.get result
         }
 
     let runJobWithApi
@@ -757,7 +844,8 @@ type HttpJobUtils
         (ctx: HttpContext)
         =
         let lang = getLanguage ctx
-        wrapAsJob (runWithApi touchAccessedAt ictx lang f) next ctx
+        let theme = getTheme ctx
+        wrapAsJob (runWithApi touchAccessedAt ictx lang theme f) next ctx
 
     let checkRateLimit
         (prefix: string)

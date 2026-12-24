@@ -1,5 +1,7 @@
 open System
 open System.IO
+open System.IO.Compression
+open System.Linq
 open System.Threading
 open System.Threading.Tasks
 open System.Collections.Generic
@@ -7,6 +9,7 @@ open Newtonsoft.Json
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Routing
+open Microsoft.AspNetCore.ResponseCompression
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
@@ -42,11 +45,16 @@ open OzmaDB.HTTP.SaveRestore
 open OzmaDB.HTTP.Actions
 open OzmaDB.HTTP.Permissions
 open OzmaDB.HTTP.Domains
+open OzmaDB.HTTP.Introspection
 open OzmaDB.HTTP.RateLimit
 open OzmaDB.HTTP.Utils
 open OzmaDB.Operations.Preload
 open OzmaDB.API.InstancesCache
+open OzmaDB.API.JavaScript
 open OzmaDB.EventLogger
+open OzmaDB.TimeTriggersWorker
+open OzmaDB.Outbox.HTTP
+open OzmaDB.OutboxWorker
 
 // Npgsql global type mapping is deprecated, but we are not sure how to make it better now.
 #nowarn "44"
@@ -77,6 +85,73 @@ type private DatabaseInstances
     let readOnlyConnectionString = deenlistConnectionString readOnlyConnectionString
     let logger = loggerFactory.CreateLogger<DatabaseInstances>()
 
+    let makeInstanceObject (instance: OzmaDBSchema.Instances.Instance) : IInstance =
+        let parsedRead = parseLimits instance.ReadRateLimitsPerUser
+        let parsedWrite = parseLimits instance.WriteRateLimitsPerUser
+
+        { new IInstance with
+            member this.Name = instance.Name
+
+            member this.Region = Option.ofObj instance.Region
+            member this.Host = instance.Host
+            member this.Port = instance.Port
+            member this.Username = instance.Username
+            member this.Password = instance.Password
+            member this.Database = instance.Database
+
+            member this.Owner = instance.Owner
+            member this.DisableSecurity = instance.DisableSecurity
+            member this.AnyoneCanRead = instance.AnyoneCanRead
+            member this.Published = instance.Published
+            member this.ShadowAdmins = instance.ShadowAdmins
+
+            member this.MaxSize = Option.ofNullable instance.MaxSize
+            member this.MaxUsers = Option.ofNullable instance.MaxUsers
+            member this.MaxRequestTime = Option.ofNullable instance.MaxRequestTime
+            member this.ReadRateLimitsPerUser = parsedRead
+            member this.WriteRateLimitsPerUser = parsedWrite
+
+            member this.MaxJSHeapSize = Option.ofNullable instance.MaxJSHeapSize
+            member this.MaxJSStackSize = Option.ofNullable instance.MaxJSStackSize
+
+            member this.AccessedAt = Option.ofNullable instance.AccessedAt
+
+            member this.UpdateAccessedAtAndDispose(newTime: Instant) =
+                let updateJob () : Task =
+                    task {
+                        try
+                            use instances =
+                                let builder = DbContextOptionsBuilder<InstancesContext>()
+                                setupDbContextLogging loggerFactory builder
+
+                                ignore
+                                <| builder.UseNpgsql(connectionString, (fun opts -> ignore <| opts.UseNodaTime()))
+
+                                new InstancesContext(builder.Options)
+
+                            let! _ =
+                                instances.Instances
+                                    // This doesn't work: https://github.com/dotnet/efcore/issues/14013
+                                    // .Where(fun inst -> inst.Id = instance.Id && (not inst.AccessedAt.HasValue || inst.AccessedAt.Value < newTime))
+                                    .FromSql(
+                                        $"""SELECT * FROM "instances" WHERE "id" = {instance.Id} AND ("accessed_at" IS NULL OR "accessed_at" < {newTime})"""
+                                    )
+                                    .ExecuteUpdateAsync(
+                                        (fun setters ->
+                                            ignore
+                                            <| setters.SetProperty((fun inst -> inst.AccessedAt), Nullable(newTime))),
+                                        lifetime.ApplicationStopping
+                                    )
+
+                            ()
+                        with e ->
+                            logger.LogError(e, "Failed to update AccessedAt")
+                    }
+
+                ignore <| Threading.Tasks.Task.Run(updateJob)
+
+            member this.Dispose() = () }
+
     new
         (
             loggerFactory: ILoggerFactory,
@@ -101,98 +176,50 @@ type private DatabaseInstances
                     new InstancesContext(builder.Options)
 
                 try
+                    let lowerHost = host.ToLowerInvariant()
+
                     let! result =
                         readOnlyInstances.Instances
                             .AsNoTracking()
-                            .FirstOrDefaultAsync((fun x -> x.Name = host && x.Enabled), cancellationToken)
+                            .FirstOrDefaultAsync(
+                                (fun x -> x.Name.ToLower() = lowerHost && x.Enabled),
+                                cancellationToken
+                            )
 
                     do! readOnlyInstances.DisposeAsync()
 
                     match result with
                     | null -> return None
-                    | instance ->
-                        let parsedRead = parseLimits instance.ReadRateLimitsPerUser
-                        let parsedWrite = parseLimits instance.WriteRateLimitsPerUser
-
-                        let obj =
-                            { new IInstance with
-                                member this.Name = instance.Name
-
-                                member this.Region = Option.ofObj instance.Region
-                                member this.Host = instance.Host
-                                member this.Port = instance.Port
-                                member this.Username = instance.Username
-                                member this.Password = instance.Password
-                                member this.Database = instance.Database
-
-                                member this.Owner = instance.Owner
-                                member this.DisableSecurity = instance.DisableSecurity
-                                member this.AnyoneCanRead = instance.AnyoneCanRead
-                                member this.Published = instance.Published
-                                member this.ShadowAdmins = instance.ShadowAdmins
-
-                                member this.MaxSize = Option.ofNullable instance.MaxSize
-                                member this.MaxUsers = Option.ofNullable instance.MaxUsers
-                                member this.MaxRequestTime = Option.ofNullable instance.MaxRequestTime
-                                member this.ReadRateLimitsPerUser = parsedRead
-                                member this.WriteRateLimitsPerUser = parsedWrite
-
-                                member this.MaxJSHeapSize = Option.ofNullable instance.MaxJSHeapSize
-                                member this.MaxJSStackSize = Option.ofNullable instance.MaxJSStackSize
-
-                                member this.AccessedAt = Option.ofNullable instance.AccessedAt
-
-                                member this.UpdateAccessedAtAndDispose(newTime: Instant) =
-                                    let updateJob () : Task =
-                                        task {
-                                            try
-                                                use instances =
-                                                    let builder = DbContextOptionsBuilder<InstancesContext>()
-                                                    setupDbContextLogging loggerFactory builder
-
-                                                    ignore
-                                                    <| builder.UseNpgsql(
-                                                        connectionString,
-                                                        fun opts -> ignore <| opts.UseNodaTime()
-                                                    )
-
-                                                    new InstancesContext(builder.Options)
-
-                                                let! _ =
-                                                    instances.Instances
-                                                        // This doesn't work: https://github.com/dotnet/efcore/issues/14013
-                                                        // .Where(fun inst -> inst.Id = instance.Id && (not inst.AccessedAt.HasValue || inst.AccessedAt.Value < newTime))
-                                                        .FromSql(
-                                                            $"""SELECT * FROM "instances" WHERE "id" = {instance.Id} AND ("accessed_at" IS NULL OR "accessed_at" < {newTime})"""
-                                                        )
-                                                        .ExecuteUpdateAsync(
-                                                            (fun inst ->
-                                                                inst.SetProperty(
-                                                                    (fun inst -> inst.AccessedAt),
-                                                                    (fun inst -> Nullable(newTime))
-                                                                )),
-                                                            lifetime.ApplicationStopping
-                                                        )
-
-                                                ()
-                                            with e ->
-                                                logger.LogError(e, "Failed to update AccessedAt")
-                                        }
-
-                                    ignore <| Threading.Tasks.Task.Run(updateJob)
-
-                                member this.Dispose() = () }
-
-                        return Some obj
+                    | instance -> return Some <| makeInstanceObject instance
                 with e ->
                     do! readOnlyInstances.DisposeAsync()
                     return reraise' e
             }
 
+        member this.GetAllInstances(cancellationToken: CancellationToken) =
+            task {
+                use readOnlyInstances =
+                    let builder = DbContextOptionsBuilder<InstancesContext>()
+                    setupDbContextLogging loggerFactory builder
+
+                    ignore
+                    <| builder.UseNpgsql(readOnlyConnectionString, (fun opts -> ignore <| opts.UseNodaTime()))
+
+                    new InstancesContext(builder.Options)
+
+                let! results =
+                    readOnlyInstances.Instances
+                        .AsNoTracking()
+                        .Where(fun x -> x.Enabled)
+                        .ToListAsync(cancellationToken)
+
+                return results |> Seq.map makeInstanceObject
+            }
+
         member this.SetExtraConnectionOptions(builder: NpgsqlConnectionStringBuilder) =
             builder.CommandTimeout <- 0
             builder.ConnectionIdleLifetime <- 30
-            builder.MaxAutoPrepare <- 50
+            builder.MaxAutoPrepare <- 400
 
 type private StaticInstance
     (instances: Map<string, Instance>, defaultInstance: Instance option, homeRegion: string option) =
@@ -243,8 +270,22 @@ type private StaticInstance
                     Task.result None
                 | Some instance -> instance |> getInstance |> Some |> Task.result
 
+        member this.GetAllInstances(cancellationToken: CancellationToken) =
+            let known = instances |> Map.values |> Seq.map getInstance
+
+            let all =
+                match defaultInstance with
+                | None -> known
+                | Some inst -> Seq.append known (Seq.singleton <| getInstance inst)
+
+            // Names are optional in the configuration, so they can't identify an instance.
+            Task.result
+            <| Seq.distinctBy (fun (inst: IInstance) -> (inst.Host, inst.Port, inst.Database, inst.Username)) all
+
         member this.SetExtraConnectionOptions(builder: NpgsqlConnectionStringBuilder) =
             builder.CommandTimeout <- 0
+            builder.ConnectionIdleLifetime <- 30
+            builder.MaxAutoPrepare <- 400
             ()
 
 let private appEndpoints (serviceProvider: IServiceProvider) : Endpoint list =
@@ -255,7 +296,8 @@ let private appEndpoints (serviceProvider: IServiceProvider) : Endpoint list =
           actionsApi serviceProvider
           infoApi serviceProvider
           permissionsApi serviceProvider
-          domainsApi serviceProvider ]
+          domainsApi serviceProvider
+          introspectionApi serviceProvider ]
 
 let private isDebug =
 #if DEBUG
@@ -377,16 +419,63 @@ let private setupRateLimiting (webAppBuilder: WebApplicationBuilder) =
     // Needed for the strategy, but we ignore it in RateLimit.fs. Painful...
     addRateLimiter services
 
+let private setupResponseCompression (webAppBuilder: WebApplicationBuilder) =
+    let configureCompression (options: ResponseCompressionOptions) =
+        // We usually sit behind a TLS-terminating proxy, but can also be exposed directly.
+        // BREACH doesn't apply: we authenticate with bearer tokens only, so a cross-origin
+        // request can't carry the caller's credentials.
+        options.EnableForHttps <- true
+        options.Providers.Add<BrotliCompressionProvider>()
+        options.Providers.Add<GzipCompressionProvider>()
+
+    // Both providers are pinned explicitly: gzip defaults to `Fastest`, which costs us
+    // about a third of the compression ratio on JSON for a couple of milliseconds saved.
+    // Compression happens on the request thread while the response is written, so on large
+    // payloads the level is a direct latency trade-off; `ozmaDB.compressionLevel` makes it
+    // tunable without a rebuild.
+    let level =
+        match
+            webAppBuilder.Configuration
+                .GetSection("OzmaDB")
+                .GetValue("CompressionLevel", "optimal")
+        with
+        | "fastest" -> CompressionLevel.Fastest
+        | "smallest" -> CompressionLevel.SmallestSize
+        | "none" -> CompressionLevel.NoCompression
+        | _ -> CompressionLevel.Optimal
+
+    let configureBrotli (options: BrotliCompressionProviderOptions) = options.Level <- level
+
+    let configureGzip (options: GzipCompressionProviderOptions) = options.Level <- level
+
+    let services = webAppBuilder.Services
+    ignore <| services.AddResponseCompression(configureCompression)
+    ignore <| services.Configure<BrotliCompressionProviderOptions>(configureBrotli)
+    ignore <| services.Configure<GzipCompressionProviderOptions>(configureGzip)
+
+let private setupQueryComments (webAppBuilder: WebApplicationBuilder) =
+    let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
+    OzmaDB.SQL.Utils.includeQueryComments <- ozmadbSection.GetValue("IncludeQueryComments", false)
+
 let private setupJSON (webAppBuilder: WebApplicationBuilder) =
     ignore
     <| webAppBuilder.Services.AddSingleton<Json.ISerializer>(NewtonsoftJson.Serializer defaultJsonSettings)
 
 let private setupEventLogger (webAppBuilder: WebApplicationBuilder) =
+    let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
+    let eventLoggerSection = ozmadbSection.GetSection("EventLogger")
     let services = webAppBuilder.Services
 
     let getEventLogger (sp: IServiceProvider) =
         let logFactory = sp.GetRequiredService<ILoggerFactory>()
-        new EventLogger(logFactory)
+
+        let settings =
+            { QueueCapacity = eventLoggerSection.GetValue("QueueCapacity", defaultEventLoggerSettings.QueueCapacity)
+              MaxFieldLength = eventLoggerSection.GetValue("MaxFieldLength", defaultEventLoggerSettings.MaxFieldLength)
+              WriteEventSampleRate =
+                eventLoggerSection.GetValue("WriteEventSampleRate", defaultEventLoggerSettings.WriteEventSampleRate) }
+
+        new EventLogger(logFactory, settings)
     // https://stackoverflow.com/a/59089881
     ignore <| services.AddSingleton<EventLogger>(getEventLogger)
 
@@ -407,16 +496,106 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
 
     let preload = resolvePreload sourcePreload
 
+    let jsHttpSection = ozmadbSection.GetSection("JavaScript").GetSection("Http")
+    let jsOutboxSection = ozmadbSection.GetSection("JavaScript").GetSection("Outbox")
+    let jsEventsSection = ozmadbSection.GetSection("JavaScript").GetSection("Events")
+
+    let allowedHosts =
+        jsHttpSection.GetSection("AllowedHosts").GetChildren()
+        |> Seq.map (fun c -> c.Value)
+        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
+        |> Seq.toArray
+
+    let jsHttpPolicy =
+        { Enabled = jsHttpSection.GetValue("Enabled", false)
+          AllowedHosts = allowedHosts
+          DefaultTimeoutMs = jsHttpSection.GetValue("DefaultTimeoutMs", 5000)
+          MaxTimeoutMs = jsHttpSection.GetValue("MaxTimeoutMs", 15000)
+          MaxRetries = jsHttpSection.GetValue("MaxRetries", 2)
+          RetryBaseDelayMs = jsHttpSection.GetValue("RetryBaseDelayMs", 200)
+          UserAgent = jsHttpSection.GetValue("UserAgent", "ozmadb/0.0") }
+
+    let jsOutboxSettings =
+        { Enabled = jsOutboxSection.GetValue("Enabled", true)
+          DefaultTimeoutMs = jsOutboxSection.GetValue("DefaultTimeoutMs", 5000)
+          MaxTimeoutMs = jsOutboxSection.GetValue("MaxTimeoutMs", 15000)
+          MaxRetries = jsOutboxSection.GetValue("MaxRetries", 5)
+          RetryBaseDelayMs = jsOutboxSection.GetValue("RetryBaseDelayMs", 500)
+          MaxBodyBytes = jsOutboxSection.GetValue("MaxBodyBytes", 256 * 1024) }
+
+    let jsWriteEventSettings =
+        { Enabled = jsEventsSection.GetValue("Enabled", defaultJSWriteEventSettings.Enabled)
+          SampleRate = jsEventsSection.GetValue("SampleRate", defaultJSWriteEventSettings.SampleRate)
+          MaxRequestLength = jsEventsSection.GetValue("MaxRequestLength", defaultJSWriteEventSettings.MaxRequestLength)
+          LogDetails = jsEventsSection.GetValue("LogDetails", defaultJSWriteEventSettings.LogDetails) }
+
+    let jsHostSettings =
+        { HttpPolicy = jsHttpPolicy
+          Outbox = jsOutboxSettings
+          Events = jsWriteEventSettings }
+
     let makeInstancesStore (sp: IServiceProvider) =
         let cacheParams =
             { Preload = preload
               LoggerFactory = sp.GetRequiredService<ILoggerFactory>()
               EventLogger = sp.GetRequiredService<EventLogger>()
-              AllowAutoMark = ozmadbSection.GetValue("AllowAutoMark", false) }
+              AllowAutoMark = ozmadbSection.GetValue("AllowAutoMark", false)
+              JSHostSettings = jsHostSettings }
 
         InstancesCacheStore cacheParams
 
     ignore <| services.AddSingleton<InstancesCacheStore>(makeInstancesStore)
+
+let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
+    let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
+    let jsHttpSection = ozmadbSection.GetSection("JavaScript").GetSection("Http")
+    let outboxWorkerSection = ozmadbSection.GetSection("OutboxWorker")
+    let services = webAppBuilder.Services
+
+    let allowedHosts =
+        jsHttpSection.GetSection("AllowedHosts").GetChildren()
+        |> Seq.map (fun c -> c.Value)
+        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
+        |> Seq.toArray
+
+    let policy =
+        { Enabled = jsHttpSection.GetValue("Enabled", false)
+          AllowedHosts = allowedHosts
+          DefaultTimeoutMs = jsHttpSection.GetValue("DefaultTimeoutMs", 5000)
+          MaxTimeoutMs = jsHttpSection.GetValue("MaxTimeoutMs", 15000)
+          MaxRetries = jsHttpSection.GetValue("MaxRetries", 2)
+          RetryBaseDelayMs = jsHttpSection.GetValue("RetryBaseDelayMs", 200)
+          UserAgent = jsHttpSection.GetValue("UserAgent", "ozmadb/0.0") }
+
+    let settings =
+        { PollDelayMs = outboxWorkerSection.GetValue("PollDelayMs", defaultOutboxWorkerSettings.PollDelayMs)
+          MaxBatchPerConnection =
+            outboxWorkerSection.GetValue("MaxBatchPerConnection", defaultOutboxWorkerSettings.MaxBatchPerConnection) }
+
+    ignore
+    <| services.AddHostedService(fun sp ->
+        let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
+        let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
+        let instancesSource = sp.GetRequiredService<IInstancesSource>()
+        new OutboxWorker(loggerFactory, instancesCache, instancesSource, policy, settings))
+
+let private setupTimeTriggersWorker (webAppBuilder: WebApplicationBuilder) =
+    let workerSection =
+        webAppBuilder.Configuration
+            .GetSection("OzmaDB")
+            .GetSection("TimeTriggersWorker")
+
+    let services = webAppBuilder.Services
+
+    let settings =
+        { MaxRunTime = workerSection.GetValue("MaxRunTime", defaultTimeTriggersWorkerSettings.MaxRunTime) }
+
+    ignore
+    <| services.AddHostedService(fun sp ->
+        let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
+        let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
+        let instancesSource = sp.GetRequiredService<IInstancesSource>()
+        new TimeTriggersWorker(loggerFactory, instancesCache, instancesSource, settings))
 
 let private setupInstancesSource (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
@@ -525,6 +704,7 @@ let private setupApp (app: IApplicationBuilder) =
     ignore
     <| app
         .UseSerilogRequestLogging()
+        .UseResponseCompression()
         .UseHttpMetrics(configureMetrics)
         .UseHttpMethodOverride()
         .UseCors(configureCors)
@@ -556,14 +736,18 @@ let main (args: string[]) : int =
             let webAppBuilder = WebApplication.CreateBuilder()
             setupConfiguration args webAppBuilder
             setupLogging webAppBuilder
+            setupQueryComments webAppBuilder
             setupAuthentication webAppBuilder
             setupRedis webAppBuilder
             setupRateLimiting webAppBuilder
+            setupResponseCompression webAppBuilder
             setupJSON webAppBuilder
             setupEventLogger webAppBuilder
             setupInstancesCache webAppBuilder
+            setupTimeTriggersWorker webAppBuilder
             setupInstancesSource webAppBuilder
             setupHttpUtils webAppBuilder
+            setupOutboxWorker webAppBuilder
 
             let app = webAppBuilder.Build()
             setupApp app

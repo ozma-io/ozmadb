@@ -22,6 +22,10 @@ let private optionTypeToString: ResolvedFieldType option -> string =
     | Some t -> string t
     | None -> "<unknown>"
 
+let private requestLinesNumberFunction = OzmaQLName "request_lines_number"
+let private currentThemeFunction = OzmaQLName "current_theme"
+let private nowFunction = OzmaQLName "now"
+
 type FunctionRepr =
     | FRFunction of SQL.SQLName
     | FRSpecial of SQL.SpecialFunction
@@ -43,6 +47,8 @@ let allowedFunctions: Map<FunctionName, FunctionRepr> =
           (OzmaQLName "ltrim", FRFunction <| SQL.SQLName "ltrim")
           (OzmaQLName "rtrim", FRFunction <| SQL.SQLName "rtrim")
           (OzmaQLName "btrim", FRFunction <| SQL.SQLName "btrim")
+          // SQL-style alias: trim(x) behaves as btrim(x).
+          (OzmaQLName "trim", FRFunction <| SQL.SQLName "btrim")
           (OzmaQLName "split_part", FRFunction <| SQL.SQLName "split_part")
           (OzmaQLName "replace", FRFunction <| SQL.SQLName "replace")
           (OzmaQLName "left", FRFunction <| SQL.SQLName "left")
@@ -52,43 +58,149 @@ let allowedFunctions: Map<FunctionName, FunctionRepr> =
           (OzmaQLName "date_part", FRFunction <| SQL.SQLName "date_part")
           (OzmaQLName "date_trunc", FRFunction <| SQL.SQLName "date_trunc")
           (OzmaQLName "isfinite", FRFunction <| SQL.SQLName "isfinite")
+          (OzmaQLName "generate_series", FRFunction <| SQL.SQLName "generate_series")
           // Special
           (OzmaQLName "coalesce", FRSpecial SQL.SFCoalesce)
+          (OzmaQLName "nullif", FRSpecial SQL.SFNullIf)
           (OzmaQLName "least", FRSpecial SQL.SFLeast)
           (OzmaQLName "greatest", FRSpecial SQL.SFGreatest) ]
 
+let allowedWindowFunctions: Map<FunctionName, SQL.SQLName> =
+    Map.ofList [ (OzmaQLName "row_number", SQL.SQLName "row_number") ]
+
+// Whitelist of functions that can appear in FROM as table functions.
+// Currently we support single-column table functions.
+let allowedTableFunctions: Map<FunctionName, SQL.SQLName> =
+    Map.ofList [ (OzmaQLName "generate_series", SQL.SQLName "generate_series") ]
+
 let private checkAllowedFunctions () =
-    allowedFunctions
-    |> Map.values
-    |> Seq.mapMaybe (function
-        | FRFunction name -> Some name
-        | _ -> None)
+    let normalAllowed =
+        allowedFunctions
+        |> Map.values
+        |> Seq.mapMaybe (function
+            | FRFunction name -> Some name
+            | _ -> None)
+
+    let allAllowed = Seq.append normalAllowed (Map.values allowedWindowFunctions)
+
+    allAllowed
     |> Seq.forall (fun name -> Map.containsKey name SQL.sqlKnownFunctions)
 
 assert checkAllowedFunctions ()
 
-let private checkFunc (name: FunctionName) (args: (ResolvedFieldType option) seq) : ResolvedFieldType =
-    try
-        match Map.tryFind name allowedFunctions with
-        | Some(FRFunction name) ->
-            let overloads = Map.find name SQL.sqlKnownFunctions
-            let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
+let private tryCheckKnownSqlFunction
+    (sqlName: SQL.SQLName)
+    (args: (ResolvedFieldType option) seq)
+    : ResolvedFieldType option =
+    match Map.tryFind sqlName SQL.sqlKnownFunctions with
+    | None -> None
+    | Some overloads ->
+        let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
 
-            match SQL.findFunctionOverloads overloads sqlArgs with
-            | None -> raisef ViewTypecheckException "Couldn't deduce function overload"
-            | Some(typs, ret) -> decompileFieldType ret
-        | Some(FRSpecial SQL.SFLeast)
-        | Some(FRSpecial SQL.SFGreatest)
-        | Some(FRSpecial SQL.SFCoalesce) ->
-            match unionTypes args with
-            | Some ret -> ret
-            | None -> raisef ViewTypecheckException "Cannot unify values of different types"
-        | None -> raisef ViewTypecheckException "Unknown function"
+        match SQL.findFunctionOverloads overloads sqlArgs with
+        | None -> None
+        | Some(_, ret) -> Some <| decompileFieldType ret
+
+let private tryCheckPgCatalogFunction
+    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
+    (sqlName: SQL.SQLName)
+    (args: (ResolvedFieldType option) seq)
+    : ResolvedFieldType option =
+    match Map.tryFind sqlName pgFunctions with
+    | None -> None
+    | Some overloads ->
+        let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
+
+        match SQL.findFunctionOverloads overloads sqlArgs with
+        | None -> None
+        | Some(_, ret) -> Some <| decompileFieldType ret
+
+let private checkFunc
+    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
+    (name: FunctionName)
+    (args: (ResolvedFieldType option) seq)
+    : ResolvedFieldType option =
+    try
+        if name = requestLinesNumberFunction then
+            let argsArr = args |> Seq.toArray
+
+            match argsArr with
+            | [||] -> Some <| FTScalar SFTInt
+            | _ -> raisef ViewTypecheckException "request_lines_number() expects no arguments"
+        else if name = currentThemeFunction then
+            let argsArr = args |> Seq.toArray
+
+            match argsArr with
+            | [||] -> Some <| FTScalar SFTString
+            | _ -> raisef ViewTypecheckException "current_theme() expects no arguments"
+        else if name = nowFunction then
+            let argsArr = args |> Seq.toArray
+
+            match argsArr with
+            | [||] -> Some <| FTScalar SFTDateTime
+            | _ -> raisef ViewTypecheckException "now() expects no arguments"
+        else
+            match Map.tryFind name allowedFunctions with
+            | Some(FRFunction name) ->
+                match tryCheckKnownSqlFunction name args with
+                | Some ret -> Some ret
+                | None -> raisef ViewTypecheckException "Couldn't deduce function overload"
+            | Some(FRSpecial SQL.SFNullIf) ->
+                let arrArgs = args |> Seq.toArray
+
+                match arrArgs with
+                | [| firstArg; secondArg |] ->
+                    let overloads = SQL.binaryOperatorSignature SQL.BOEq
+
+                    match
+                        SQL.findBinaryOpOverloads
+                            overloads
+                            (Option.map compileFieldType firstArg)
+                            (Option.map compileFieldType secondArg)
+                    with
+                    | None -> raisef ViewTypecheckException "Cannot compare NULLIF arguments"
+                    | Some((firstTyp, _), _) -> Some <| decompileFieldType firstTyp
+                | _ -> raisef ViewTypecheckException "NULLIF expects exactly two arguments"
+            | Some(FRSpecial SQL.SFLeast)
+            | Some(FRSpecial SQL.SFGreatest)
+            | Some(FRSpecial SQL.SFCoalesce) ->
+                match unionTypes args with
+                | Some ret -> Some ret
+                | None -> raisef ViewTypecheckException "Cannot unify values of different types"
+            | None ->
+                let sqlName = SQL.SQLName <| string name
+
+                match tryCheckKnownSqlFunction sqlName args with
+                | Some ret -> Some ret
+                | None -> tryCheckPgCatalogFunction pgFunctions sqlName args
     with e ->
         raisefWithInner
             ViewTypecheckException
             e
             "In function call %O(%s)"
+            name
+            (args |> Seq.map optionTypeToString |> String.concat ", ")
+
+let private checkWindowFunc (name: FunctionName) (args: (ResolvedFieldType option) seq) : ResolvedFieldType option =
+    try
+        let sqlName =
+            match Map.tryFind name allowedWindowFunctions with
+            | Some mapped -> mapped
+            | None -> SQL.SQLName <| string name
+
+        match Map.tryFind sqlName SQL.sqlKnownFunctions with
+        | None -> None
+        | Some overloads ->
+            let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
+
+            match SQL.findFunctionOverloads overloads sqlArgs with
+            | None -> raisef ViewTypecheckException "Couldn't deduce window function overload"
+            | Some(_, ret) -> Some <| decompileFieldType ret
+    with e ->
+        raisefWithInner
+            ViewTypecheckException
+            e
+            "In window function call %O(%s)"
             name
             (args |> Seq.map optionTypeToString |> String.concat ", ")
 
@@ -125,7 +237,7 @@ let resolvedRefType (layout: ILayoutBits) (linked: LinkedBoundFieldRef) : Resolv
         let field = entity.FindField lastField.Name |> Option.get
         Some <| resolvedFieldType field.Field
 
-type private Typechecker(layout: ILayoutBits) =
+type private Typechecker(layout: ILayoutBits, pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>) =
     let rec typecheckBinaryLogical (a: ResolvedFieldExpr) (b: ResolvedFieldExpr) : ResolvedFieldType =
         let ta = typecheckFieldExpr a
 
@@ -172,6 +284,16 @@ type private Typechecker(layout: ILayoutBits) =
         | Some(FTScalar ftyp) -> raisef ViewTypecheckException "Array expected, %O found" ftyp
 
         scalarBool
+
+    and typecheckArrayIndex (arr: ResolvedFieldExpr) (idx: ResolvedFieldExpr) : ResolvedFieldType =
+        let tarr = typecheckFieldExpr arr
+        let tidx = typecheckFieldExpr idx
+        ignore <| checkBinaryOp BOEq tidx (Some(FTScalar SFTInt))
+
+        match tarr with
+        | Some(FTArray typ) -> FTScalar typ
+        | Some(FTScalar typ) -> raisef ViewTypecheckException "Array expected, %O found" typ
+        | None -> raisef ViewTypecheckException "Could not infer array type in index expression"
 
     and typecheckCase
         (es: (ResolvedFieldExpr * ResolvedFieldExpr)[])
@@ -227,12 +349,27 @@ type private Typechecker(layout: ILayoutBits) =
             Some <| checkBinaryOp op ta tb
         | FEAll(e, op, arr) -> Some <| typecheckInArray e op arr
         | FEAny(e, op, arr) -> Some <| typecheckInArray e op arr
+        | FEArrayIndex(arr, idx) -> Some <| typecheckArrayIndex arr idx
         | FESimilarTo(e, pat) -> Some <| typecheckLike e pat
         | FENotSimilarTo(e, pat) -> Some <| typecheckLike e pat
         | FEDistinct(a, b) -> Some <| typecheckEqLogical a b
         | FENotDistinct(a, b) -> Some <| typecheckEqLogical a b
         | FEIn(e, vals) -> Some <| typecheckInValues e vals
         | FENotIn(e, vals) -> Some <| typecheckInValues e vals
+        | FEBetween(e, lo, hi) ->
+            let te = typecheckFieldExpr e
+            let tlo = typecheckFieldExpr lo
+            let thi = typecheckFieldExpr hi
+            ignore <| checkBinaryOp BOLessEq tlo te
+            ignore <| checkBinaryOp BOLessEq te thi
+            Some scalarBool
+        | FENotBetween(e, lo, hi) ->
+            let te = typecheckFieldExpr e
+            let tlo = typecheckFieldExpr lo
+            let thi = typecheckFieldExpr hi
+            ignore <| checkBinaryOp BOLessEq tlo te
+            ignore <| checkBinaryOp BOLessEq te thi
+            Some scalarBool
         | FEInQuery(e, query) -> raisef ViewTypecheckException "Not implemented"
         | FENotInQuery(e, query) -> raisef ViewTypecheckException "Not implemented"
         | FECast(e, typ) ->
@@ -254,14 +391,33 @@ type private Typechecker(layout: ILayoutBits) =
             Some <| FTScalar SFTJson
         | FEFunc(name, args) ->
             let argTypes = Seq.map typecheckFieldExpr args
-            Some <| checkFunc name argTypes
-        | FEAggFunc(name, args) -> raisef ViewTypecheckException "Not implemented"
+            checkFunc pgFunctions name argTypes
+        | FEWindowFunc(name, args, window) ->
+            Array.iter (typecheckFieldExpr >> ignore) args
+            Array.iter (typecheckFieldExpr >> ignore) window.PartitionBy
+
+            Array.iter
+                (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) -> typecheckFieldExpr ord.Expr |> ignore)
+                window.OrderBy
+
+            let argTypes = Seq.map typecheckFieldExpr args
+            checkWindowFunc name argTypes
+        | FEAggFunc(name, args, filter) -> raisef ViewTypecheckException "Not implemented"
         | FESubquery query -> raisef ViewTypecheckException "Not implemented"
+        | FEExists query -> Some(FTScalar SFTBool)
         | FEInheritedFrom(f, nam) -> Some(FTScalar SFTBool)
         | FEOfType(f, nam) -> Some(FTScalar SFTBool)
 
     member this.TypecheckFieldExpr expr = typecheckFieldExpr expr
 
 let typecheckFieldExpr (layout: ILayoutBits) (expr: ResolvedFieldExpr) : ResolvedFieldType option =
-    let resolver = Typechecker layout
+    let resolver = Typechecker(layout, Map.empty)
+    resolver.TypecheckFieldExpr expr
+
+let typecheckFieldExprWithPgFunctions
+    (layout: ILayoutBits)
+    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
+    (expr: ResolvedFieldExpr)
+    : ResolvedFieldType option =
+    let resolver = Typechecker(layout, pgFunctions)
     resolver.TypecheckFieldExpr expr

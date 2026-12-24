@@ -5,7 +5,6 @@ open System.Linq
 open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 open Microsoft.EntityFrameworkCore
-open Newtonsoft.Json
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
@@ -31,16 +30,13 @@ let private canExplain: RoleType -> bool =
 let private userViewComments
     (source: UserViewSource)
     (role: RoleType)
-    (arguments: ArgumentValuesMap)
-    (chunk: SourceQueryChunk)
+    (_arguments: ArgumentValuesMap)
+    (_chunk: SourceQueryChunk)
     =
     let sourceStr =
         match source with
-        | UVAnonymous q -> sprintf "(%s)" q
+        | UVAnonymous _ -> "anonymous view"
         | UVNamed ref -> ref.ToOzmaQLString()
-
-    let argumentsStr = sprintf ", arguments %s" (JsonConvert.SerializeObject arguments)
-    let chunkStr = sprintf ", chunk %s" (JsonConvert.SerializeObject chunk)
 
     let roleStr =
         match role with
@@ -48,7 +44,27 @@ let private userViewComments
         | RTRole role when role.CanRead -> ""
         | RTRole role -> sprintf ", role %O" role.Ref
 
-    String.concat "" [ sourceStr; argumentsStr; chunkStr; roleStr ]
+    String.concat "" [ sourceStr; roleStr ]
+
+// Same semantics as `getReadRole`, but keeps the role reference around so that the restricted
+// view can be memoized per role.
+let private getReadRoleWithRef =
+    function
+    | RTRoot -> None
+    | RTRole role when role.CanRead -> None
+    | RTRole role -> role.Role |> Option.map (fun r -> (role.Ref, r))
+
+// Restricting a view to a role rewrites the whole query AST, so go through the context cache
+// whenever we have a role reference to key it on.
+let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: CompiledViewExpr) =
+    OzmaDB.Metrics.measureStage "permissions"
+    <| fun () ->
+        match getReadRoleWithRef roleType with
+        | None -> compiled
+        | Some(Some roleRef, role) -> ctx.GetRoleView compiled roleRef role
+        | Some(None, role) ->
+            let appliedDb = applyPermissions ctx.Layout role compiled.UsedDatabase
+            applyRoleViewExpr ctx.Layout appliedDb compiled
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with
@@ -75,6 +91,21 @@ type UserViewsAPI(api: IOzmaDBAPI) =
     let ctx = rctx.Context
     let logger = ctx.LoggerFactory.CreateLogger<UserViewsAPI>()
 
+    let checkDeniedUserView (ref: ResolvedUserViewRef) : Result<unit, UserViewErrorInfo> =
+        match rctx.User.Effective.Type with
+        | RTRoot -> Ok()
+        | RTRole role when role.CanRead -> Ok()
+        | RTRole role ->
+            let deniedViews =
+                match role.Role with
+                | None -> Set.empty
+                | Some r -> r.DeniedUserViews
+
+            if Set.contains ref deniedViews then
+                Error(UVEAccessDenied(sprintf "Access to user view %O is denied" ref))
+            else
+                Ok()
+
     let resolveSource
         (source: UserViewSource)
         (flags: UserViewFlags)
@@ -91,26 +122,30 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                     return Ok anon
                 | UVNamed ref ->
-                    if flags.ForceRecompile then
-                        let! uv =
-                            ctx.Transaction.System.UserViews
-                                .AsQueryable()
-                                .Where(fun uv -> uv.Schema.Name = string ref.Schema && uv.Name = string ref.Name)
-                                .FirstOrDefaultAsync(ctx.CancellationToken)
+                    match checkDeniedUserView ref with
+                    | Error e -> return Error e
+                    | Ok() ->
 
-                        if isNull uv then
-                            return Error UVENotFound
+                        if flags.ForceRecompile then
+                            let! uv =
+                                ctx.Transaction.System.UserViews
+                                    .AsQueryable()
+                                    .Where(fun uv -> uv.Schema.Name = string ref.Schema && uv.Name = string ref.Name)
+                                    .FirstOrDefaultAsync(ctx.CancellationToken)
+
+                            if isNull uv then
+                                return Error UVENotFound
+                            else
+                                let! anon = ctx.ResolveAnonymousView true (Some ref.Schema) uv.Query
+                                return Ok <| applyFlags flags anon
                         else
-                            let! anon = ctx.ResolveAnonymousView true (Some ref.Schema) uv.Query
-                            return Ok <| applyFlags flags anon
-                    else
-                        match ctx.UserViews.Find ref with
-                        | None -> return Error UVENotFound
-                        | Some(Error e) ->
-                            logger.LogError(e.Error, "Requested user view {uv} is broken", ref)
-                            let msg = sprintf "User view %O is broken: %s" ref (fullUserMessage e.Error)
-                            return Error <| UVEOther msg
-                        | Some(Ok cached) -> return Ok <| applyFlags flags cached
+                            match ctx.UserViews.Find ref with
+                            | None -> return Error UVENotFound
+                            | Some(Error e) ->
+                                logger.LogError(e.Error, "Requested user view {uv} is broken", ref)
+                                let msg = sprintf "User view %O is broken: %s" ref (fullUserMessage e.Error)
+                                return Error <| UVEOther msg
+                            | Some(Ok cached) -> return Ok <| applyFlags flags cached
             with
             | :? UserViewResolveException as ex when ex.IsUserException ->
                 logger.LogError(ex, "Failed to compile user view {uv}", source)
@@ -165,18 +200,29 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                     | Error e -> return Error e
                     | Ok uv ->
                         try
-                            let compiled =
-                                match getReadRole rctx.User.Effective.Type with
-                                | None -> uv.UserView.Compiled
-                                | Some role ->
-                                    let appliedDb = applyPermissions ctx.Layout role uv.UserView.Compiled.UsedDatabase
-                                    applyRoleViewExpr ctx.Layout appliedDb uv.UserView.Compiled
+                            let compiled = applyReadRole ctx rctx.User.Effective.Type uv.UserView.Compiled
 
                             let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                             let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
-                            let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+
+                            let (extraLocalArgs, query, baseQuery) =
+                                if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+                                    queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
+                                else
+                                    let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+
+                                    (extraLocalArgs, query, query)
+
                             let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-                            let compiled = { compiled with Query = query }
+
+                            let compiled =
+                                { compiled with
+                                    Query = query
+                                    RequestLinesNumberBaseExpression =
+                                        if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+                                            Some baseQuery.Expression
+                                        else
+                                            None }
 
                             let maybeArgs =
                                 Option.map
@@ -213,7 +259,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
             }
 
     member this.GetUserView(req: UserViewRequest) : Task<Result<UserViewEntriesResponse, UserViewErrorInfo>> =
-        wrapAPINoResult rctx "getUserView" req
+        wrapAPIError rctx "getUserView" req
         <| fun () ->
             task {
                 let flags = Option.defaultValue emptyUserViewFlags req.Flags
@@ -222,18 +268,41 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                 | Error e -> return Error e
                 | Ok uv ->
                     try
-                        let compiled =
-                            match getReadRole rctx.User.Effective.Type with
-                            | None -> uv.UserView.Compiled
-                            | Some role ->
-                                let appliedDb = applyPermissions ctx.Layout role uv.UserView.Compiled.UsedDatabase
-                                applyRoleViewExpr ctx.Layout appliedDb uv.UserView.Compiled
+                        let compiled = applyReadRole ctx rctx.User.Effective.Type uv.UserView.Compiled
 
                         let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                         let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
-                        let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+
+                        // Counting all matching rows requires running the query without a limit, which
+                        // roughly doubles the cost. Clients that render the count lazily ask us to skip it.
+                        let deferRequestLinesNumber =
+                            flags.DeferRequestLinesNumber
+                            && Option.isSome compiled.RequestLinesNumberPlaceholderId
+
+                        let (extraLocalArgs, query, baseQuery) =
+                            if
+                                Option.isSome compiled.RequestLinesNumberPlaceholderId
+                                && not deferRequestLinesNumber
+                            then
+                                queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
+                            else
+                                let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
+                                (extraLocalArgs, query, query)
+
                         let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-                        let compiled = { compiled with Query = query }
+
+                        let compiled =
+                            { compiled with
+                                Query = query
+                                DeferRequestLinesNumber = deferRequestLinesNumber
+                                RequestLinesNumberBaseExpression =
+                                    if
+                                        Option.isSome compiled.RequestLinesNumberPlaceholderId
+                                        && not deferRequestLinesNumber
+                                    then
+                                        Some baseQuery.Expression
+                                    else
+                                        None }
 
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
@@ -269,7 +338,11 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                                 ctx.CancellationToken
                                 getResult
 
-                        return Ok { Info = uv.Info; Result = res }
+                        return
+                            Ok
+                                { Info = uv.Info
+                                  Result = res
+                                  DeferredRequestLinesNumber = deferRequestLinesNumber }
                     with
                     | :? ChunkException as e when e.IsUserException ->
                         logger.LogError(e, "Failed to parse chunk for user view {uv}", req.Source)

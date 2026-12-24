@@ -108,7 +108,11 @@ type PrettyTriggerMeta =
       Time: TriggerTime
       OnInsert: bool
       OnUpdateFields: FieldName[]
-      OnDelete: bool }
+      OnDelete: bool
+      OnTimeFields: FieldName[]
+      [<DefaultValue(0)>]
+      OnTimeOffsetValue: int
+      OnTimeOffsetUnit: TriggerTimeOffsetUnit }
 
 type PrettyActionMeta = { AllowBroken: bool }
 
@@ -787,7 +791,7 @@ let private loadRestoredRows
                     { A = from
                       B = referenceFrom
                       Type = Left
-                      Condition = joinCheck }
+                      Condition = Some joinCheck }
 
                 from <- FJoin join
 
@@ -890,7 +894,7 @@ let private loadRestoredRows
         { A = from
           B = sourceFrom
           Type = Left
-          Condition = joinCheck }
+          Condition = Some joinCheck }
 
     let singleSelect =
         { emptySingleSelectExpr with
@@ -1422,12 +1426,6 @@ let restoreSchemas
 
         let! layoutUpdate = updateLayout conn.System newLayout cancellationToken
 
-        let! permissionsUpdate =
-            try
-                updatePermissions conn.System newPerms cancellationToken
-            with :? SystemUpdaterException as e ->
-                raisefUserWithInner RestoreSchemaException e "Failed to restore permissions"
-
         let! userViewsUpdate =
             try
                 updateUserViews conn.System newUserViews cancellationToken
@@ -1458,6 +1456,13 @@ let restoreSchemas
             with :? SystemUpdaterException as e ->
                 raisefUserWithInner RestoreSchemaException e "Failed to restore triggers"
 
+        // Roles refer to user views, actions and triggers.
+        let! permissionsUpdate =
+            try
+                updatePermissions conn.System newPerms cancellationToken
+            with :? SystemUpdaterException as e ->
+                raisefUserWithInner RestoreSchemaException e "Failed to restore permissions"
+
         let fullUpdate =
             seq {
                 layoutUpdate
@@ -1483,15 +1488,29 @@ let private prettifyTriggerMeta (trigger: SourceTrigger) : PrettyTriggerMeta =
       Time = trigger.Time
       OnInsert = trigger.OnInsert
       OnUpdateFields = trigger.OnUpdateFields
-      OnDelete = trigger.OnDelete }
+      OnDelete = trigger.OnDelete
+      OnTimeFields = trigger.OnTimeFields
+      OnTimeOffsetValue = trigger.OnTimeOffsetValue
+      OnTimeOffsetUnit = trigger.OnTimeOffsetUnit }
 
 let private deprettifyTrigger (meta: PrettyTriggerMeta) (procedure: string) : SourceTrigger =
+    let onTimeFields = if isNull meta.OnTimeFields then [||] else meta.OnTimeFields
+
+    let onTimeOffsetUnit =
+        if isNull (box meta.OnTimeOffsetUnit) then
+            TTOUMinutes
+        else
+            meta.OnTimeOffsetUnit
+
     { AllowBroken = meta.AllowBroken
       Priority = meta.Priority
       Time = meta.Time
       OnInsert = meta.OnInsert
       OnUpdateFields = meta.OnUpdateFields
       OnDelete = meta.OnDelete
+      OnTimeFields = onTimeFields
+      OnTimeOffsetValue = meta.OnTimeOffsetValue
+      OnTimeOffsetUnit = onTimeOffsetUnit
       Procedure = procedure }
 
 let private prettifyColumnField

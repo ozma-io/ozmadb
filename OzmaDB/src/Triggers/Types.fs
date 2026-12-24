@@ -26,6 +26,9 @@ type ResolvedTrigger =
       OnInsert: bool
       OnUpdateFields: TriggerUpdateFields
       OnDelete: bool
+      OnTimeFields: Set<FieldName>
+      OnTimeOffsetValue: int
+      OnTimeOffsetUnit: TriggerTimeOffsetUnit
       Procedure: string
       AllowBroken: bool }
 

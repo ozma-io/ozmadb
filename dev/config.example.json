@@ -36,6 +36,43 @@
     "jobs": {
       "remoteIdleTimeout": "00:00:10",
       "hybridLocalTimeout": "00:00:25"
+    },
+    "javaScript": {
+      "http": {
+        "enabled": false,
+        "allowedHosts": [
+          "api.example.com",
+          "*.internal.example.com"
+        ],
+        "defaultTimeoutMs": 5000,
+        "maxTimeoutMs": 15000,
+        "maxRetries": 2,
+        "retryBaseDelayMs": 200,
+        "userAgent": "ozmadb/0.0"
+      },
+      "outbox": {
+        "enabled": true,
+        "defaultTimeoutMs": 5000,
+        "maxTimeoutMs": 15000,
+        "maxRetries": 5,
+        "retryBaseDelayMs": 500,
+        "maxBodyBytes": 262144
+      }
+    },
+    "outboxWorker": {
+      "pollDelayMs": 1000,
+      "maxBatchPerConnection": 64
+    },
+    // Opt-ins for the riskier /introspection endpoints (all of /introspection is root-only).
+    "introspection": {
+      // POST /introspection/sql: arbitrary SELECTs in a read-only transaction that is never committed. Root can
+      // read anything the database role can, and read-only mode still allows side-effecting functions such as
+      // pg_terminate_backend/pg_cancel_backend on other sessions of the same role. Refused when the database has
+      // dblink/postgres_fdw or the role is privileged.
+      "allowRawSql": false,
+      // POST /introspection/dry_run with "mode": "full": runs the migration DDL and rolls it back, holding the
+      // migration lock and locks on altered tables for up to ~30 s (statement_timeout). "plan" mode is always on.
+      "allowFullDryRun": false
     }
   }
 }

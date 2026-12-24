@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <Version>0.0.9</Version>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
 
     <!-- Store generated parsers in intermediate build directory -->
@@ -15,13 +15,18 @@
     <EnableDefaultContentItems>false</EnableDefaultContentItems>
 
     <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Precompile to native code: without it every method is JITted on startup, which shows up
+         as slow first requests after a deploy or a restart. -->
+    <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="src/Exception.fs" />
     <Compile Include="src/Parsing.fs" />
+    <Compile Include="src/Metrics.fs" />
 
     <Compile Include="src/SQL/Utils.fs" />
     <Compile Include="src/SQL/Parsing.fs" />
@@ -66,6 +71,7 @@
     <Compile Include="src/Triggers/Source.fs" />
     <Compile Include="src/Triggers/Types.fs" />
     <Compile Include="src/Triggers/Merge.fs" />
+    <Compile Include="src/Triggers/Time.fs" />
 
     <!-- Needed early for OzmaQL compilation -->
     <Compile Include="src/Attributes/Source.fs" />
@@ -121,6 +127,9 @@
     <Compile Include="src/Actions/Resolve.fs" />
     <Compile Include="src/Actions/Schema.fs" />
     <Compile Include="src/Actions/Run.fs" />
+    <Compile Include="src/Actions/Schedule.fs" />
+    <Compile Include="src/Outbox/HTTP.fs" />
+    <Compile Include="src/Outbox/Queue.fs" />
 
     <Compile Include="src/Triggers/Resolve.fs" />
     <Compile Include="src/Triggers/Run.fs" />
@@ -146,6 +155,7 @@
     <Compile Include="src/Triggers/Update.fs" />
     <Compile Include="src/UserViews/Update.fs" />
 
+    <Compile Include="src/Operations/UserDefinedDDL.fs" />
     <Compile Include="src/Operations/Preload.fs" />
     <Compile Include="src/Operations/SaveRestore.fs" />
 
@@ -160,6 +170,7 @@
     <Compile Include="src/API/Actions.fs" />
     <Compile Include="src/API/Permissions.fs" />
     <Compile Include="src/API/Domains.fs" />
+    <Compile Include="src/API/Introspection.fs" />
     <Compile Include="src/API/API.fs" />
 
     <Compile Include="src/HTTP/RateLimit.fs" />
@@ -172,6 +183,10 @@
     <Compile Include="src/HTTP/SaveRestore.fs" />
     <Compile Include="src/HTTP/Permissions.fs" />
     <Compile Include="src/HTTP/Domains.fs" />
+    <Compile Include="src/InstanceWorker.fs" />
+    <Compile Include="src/HTTP/Introspection.fs" />
+    <Compile Include="src/TimeTriggersWorker.fs" />
+    <Compile Include="src/OutboxWorker.fs" />
 
     <Compile Include="src/Program.fs" />
   </ItemGroup>
@@ -182,27 +197,29 @@
 
     <PackageReference Update="FSharp.Core" Version="8.0.*" />
     <PackageReference Include="FSharpPlus" Version="1.6.*" />
-    <PackageReference Include="Npgsql" Version="8.0.*" />
-    <PackageReference Include="Npgsql.Json.NET" Version="8.0.*" />
-    <PackageReference Include="Npgsql.NodaTime" Version="8.0.*" />
-    <PackageReference Include="FsLexYacc" Version="11.3.*" />
-    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="8.0.*" />
-    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL.NodaTime" Version="8.0.*" />
-    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.*" />
+    <PackageReference Include="Npgsql" Version="10.0.*" />
+    <PackageReference Include="Npgsql.Json.NET" Version="10.0.*" />
+    <PackageReference Include="Npgsql.NodaTime" Version="10.0.*" />
+    <PackageReference Include="FsLexYacc" Version="11.4.*" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.*" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL.NodaTime" Version="10.0.*" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.*" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.*" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.*" />
     <PackageReference Include="FluidCaching" Version="1.3.*" />
     <PackageReference Include="Giraffe" Version="6.4.*" />
     <PackageReference Include="System.Data.HashFunction.CityHash" Version="2.0.*" />
     <PackageReference Include="System.Linq.Async" Version="6.0.*" />
-    <PackageReference Include="NodaTime" Version="3.1.*" />
-    <PackageReference Include="NodaTime.Serialization.JsonNet" Version="3.1.*" />
+    <PackageReference Include="NodaTime" Version="3.3.*" />
+    <PackageReference Include="NodaTime.Serialization.JsonNet" Version="3.3.*" />
     <PackageReference Include="AspNetCoreRateLimit" Version="5.0.*" />
     <PackageReference Include="AspNetCoreRateLimit.Redis" Version="2.0.*" />
     <PackageReference Include="Serilog" Version="3.1.*" />
     <PackageReference Include="Serilog.AspNetCore" Version="8.0.*" />
     <PackageReference Include="Serilog.Enrichers.Thread" Version="3.1.*" />
     <PackageReference Include="prometheus-net.AspNetCore" Version="8.2.*" />
-    <PackageReference Include="Microsoft.ClearScript.linux-x64" Version="7.4.*" />
-    <PackageReference Include="Microsoft.IdentityModel.LoggingExtensions" Version="8.0.*" />
+    <PackageReference Include="Microsoft.ClearScript.linux-x64" Version="7.5.*" />
+    <PackageReference Include="Microsoft.IdentityModel.LoggingExtensions" Version="8.22.*" />
   </ItemGroup>
 
 </Project>

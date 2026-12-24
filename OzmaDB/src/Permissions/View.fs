@@ -26,10 +26,15 @@ type private PermissionsApplier
         arguments <- newArguments
         restr
 
-    let rec buildSelectUpdateRestriction entityRef =
-        let filter = Map.find entityRef allowedDatabase
+    // Entities read `WITH SUPERUSER ROLE` are skipped by the callers. Any other missing entity means
+    // that its usage was not tracked, so we must not run the query without restrictions.
+    let getAllowedEntity (entityRef: OzmaQL.ResolvedEntityRef) =
+        match Map.tryFind entityRef allowedDatabase with
+        | Some allowed -> allowed
+        | None -> raisef PermissionsApplyException "Access denied to entity %O" entityRef
 
-        filter.SelectUpdate
+    let rec buildSelectUpdateRestriction entityRef =
+        (getAllowedEntity entityRef).SelectUpdate
         |> Option.get
         |> filterToOption
         |> Option.map (compileSingleRestriction entityRef)
@@ -42,23 +47,35 @@ type private PermissionsApplier
 
     and getSelectRestriction = memoizeN buildSelectRestriction
 
-    let getUpdateValueRestriction entityRef newTableName =
+    let getUpdateRestriction entityRef newTableName =
         buildSelectUpdateRestriction entityRef
-        |> Option.map (restrictionToValueExpr entityRef newTableName)
+        |> Option.map (restrictionToDMLExpr entityRef newTableName)
 
     let rec buildDeleteRestriction entityRef =
-        let filter = Map.find entityRef allowedDatabase
-
-        filter.Delete
+        (getAllowedEntity entityRef).Delete
         |> Option.get
         |> filterToOption
         |> Option.map (compileSingleRestriction entityRef)
 
     and getDeleteRestriction = memoizeN buildDeleteRestriction
 
-    let getDeleteValueRestriction entityRef newTableName =
+    let getDeleteRestrictionDML entityRef newTableName =
         getDeleteRestriction entityRef
-        |> Option.map (restrictionToValueExpr entityRef newTableName)
+        |> Option.map (restrictionToDMLExpr entityRef newTableName)
+
+    let appendFromExpr (oldFrom: FromExpr option) (newFrom: FromExpr option) =
+        match newFrom with
+        | None -> oldFrom
+        | Some newFrom ->
+            match oldFrom with
+            | None -> Some newFrom
+            | Some oldFrom ->
+                Some
+                <| FJoin
+                    { Type = Cross
+                      A = oldFrom
+                      B = newFrom
+                      Condition = None }
 
     let rec applyToSelectTreeExpr: SelectTreeExpr -> SelectTreeExpr =
         function
@@ -108,8 +125,8 @@ type private PermissionsApplier
                     if entityInfo.AsRoot then
                         let newWhere = Option.unionWith (curry VEAnd) where entityInfo.Check
                         (from, newWhere, joins)
+                    // We restrict them in FROM expression.
                     else if not entityInfo.IsInner then
-                        // We restrict them in FROM expression.
                         let newWhere = Option.unionWith (curry VEAnd) where entityInfo.Check
                         (from, newWhere, joins)
                     else
@@ -157,6 +174,7 @@ type private PermissionsApplier
             | _ -> failwith "SELECT annotation is required"
 
         { Columns = Array.map applyToSelectedColumn query.Columns
+          Distinct = query.Distinct
           From = from
           Where = where
           GroupBy = Array.map applyToValueExpr query.GroupBy
@@ -216,7 +234,7 @@ type private PermissionsApplier
                 { Type = join.Type
                   A = applyToFromExpr join.A
                   B = applyToFromExpr join.B
-                  Condition = applyToValueExpr join.Condition }
+                  Condition = Option.map applyToValueExpr join.Condition }
 
     and applyToInsertValue =
         function
@@ -257,11 +275,11 @@ type private PermissionsApplier
           Extra = query.Extra }
 
     and applyToUpdateExpr (query: UpdateExpr) : UpdateExpr =
-        let newWhere =
+        let newRestriction =
             match query.Table.Extra with
             | :? RealEntityAnnotation as tableInfo ->
                 let newTableName = (operationTableRef query.Table).Name
-                getUpdateValueRestriction tableInfo.RealEntity newTableName
+                getUpdateRestriction tableInfo.RealEntity newTableName
             | :? NoEntityAnnotation -> None
             | _ -> failwith "Entity annotation is required"
 
@@ -271,22 +289,26 @@ type private PermissionsApplier
             | _ -> query.Where
 
         let oldWhere = Option.map applyToValueExpr oldWhere
+        let newWhere = Option.map (fun restr -> restr.Where) newRestriction
         let where = Option.unionWith (curry VEAnd) oldWhere newWhere
+
+        let from =
+            appendFromExpr (Option.map applyToFromExpr query.From) (Option.bind (fun r -> r.From) newRestriction)
 
         { CTEs = Option.map applyToCommonTableExprs query.CTEs
           Table = query.Table
           Assignments = Array.map applyToUpdateAssignExpr query.Assignments
-          From = Option.map applyToFromExpr query.From
+          From = from
           Where = where
           Returning = query.Returning
           Extra = query.Extra }
 
     and applyToDeleteExpr (query: DeleteExpr) : DeleteExpr =
-        let newWhere =
+        let newRestriction =
             match query.Table.Extra with
             | :? RealEntityAnnotation as tableInfo ->
                 let newTableName = (operationTableRef query.Table).Name
-                getDeleteValueRestriction tableInfo.RealEntity newTableName
+                getDeleteRestrictionDML tableInfo.RealEntity newTableName
             | :? NoEntityAnnotation -> None
             | _ -> failwith "Entity annotation is required"
 
@@ -296,11 +318,15 @@ type private PermissionsApplier
             | _ -> query.Where
 
         let oldWhere = Option.map applyToValueExpr oldWhere
+        let newWhere = Option.map (fun restr -> restr.Where) newRestriction
         let where = Option.unionWith (curry VEAnd) oldWhere newWhere
+
+        let using =
+            appendFromExpr (Option.map applyToFromExpr query.Using) (Option.bind (fun r -> r.From) newRestriction)
 
         { CTEs = Option.map applyToCommonTableExprs query.CTEs
           Table = query.Table
-          Using = Option.map applyToFromExpr query.Using
+          Using = using
           Where = where
           Returning = query.Returning
           Extra = query.Extra }
@@ -314,6 +340,7 @@ type private PermissionsApplier
 
     member this.ApplyToSelectExpr expr = applyToSelectExpr expr
     member this.ApplyToValueExpr expr = applyToValueExpr expr
+    member this.ApplyToCommonTableExprs ctes = applyToCommonTableExprs ctes
     member this.ApplyToInsertExpr expr = applyToInsertExpr expr
     member this.ApplyToUpdateExpr expr = applyToUpdateExpr expr
     member this.ApplyToDeleteExpr expr = applyToDeleteExpr expr
@@ -358,6 +385,7 @@ let applyRoleViewExpr
 
     let singleRowQuery =
         { view.SingleRowQuery with
+            CTEs = Option.map applier.ApplyToCommonTableExprs view.SingleRowQuery.CTEs
             SingleRowColumns = Array.map mapSingleRowColumn view.SingleRowQuery.SingleRowColumns }
 
     let newQuery =
