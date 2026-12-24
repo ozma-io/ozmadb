@@ -315,12 +315,20 @@ export interface IExecutedViewExpr {
  * User view API responses.
  */
 
+export interface IRealtimeSnapshot {
+  cursor?: string
+  schema: number
+  topics: Record<string, number>
+}
+
 export interface IViewExprResult {
+  realtime?: IRealtimeSnapshot
   info: IResultViewInfo
   result: IExecutedViewExpr
 }
 
 export interface IViewInfoResult {
+  realtime?: IRealtimeSnapshot
   info: IResultViewInfo
   constAttributes: AttributesMap
   constColumnAttributes: AttributesMap[]
@@ -360,8 +368,17 @@ export interface IReferencesTree {
  * Action API responses.
  */
 
+export type ActionFinishStatus = 'success' | 'warning' | 'error'
+
+export interface IActionFinishInfo {
+  status: ActionFinishStatus
+  userData?: unknown
+  message?: string
+}
+
 export interface IActionResult {
   result: unknown
+  finishInfo?: IActionFinishInfo
 }
 
 /*

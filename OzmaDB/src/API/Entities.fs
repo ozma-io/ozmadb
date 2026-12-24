@@ -7,7 +7,6 @@ open System.Linq
 open FSharpPlus
 open Microsoft.Extensions.Logging
 open Microsoft.EntityFrameworkCore
-open Newtonsoft.Json
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
@@ -21,20 +20,29 @@ open OzmaDB.Triggers.Types
 open OzmaDB.Triggers.Source
 open OzmaDB.Triggers.Merge
 open OzmaDB.Triggers.Run
+open OzmaDB.Triggers.Time
+open OzmaDB.Permissions.Source
+open OzmaDB.Permissions.Types
 open OzmaDB.Operations.Entity
 open OzmaDB.Operations.Command
 open OzmaDB.API.Types
 
-let private insertEntryComments (ref: ResolvedEntityRef) (role: RoleType) (arguments: LocalArgumentsMap) =
+let private isTriggerPrivileged (triggerRef: TriggerRef) (role: ResolvedRole) : bool =
+    role.PrivilegedTriggers
+    |> Set.exists (function
+        | SPTAll -> true
+        | SPTSchema schema -> schema = triggerRef.Schema
+        | SPTTrigger ref -> ref = triggerRef)
+
+let private insertEntryComments (ref: ResolvedEntityRef) (role: RoleType) (_arguments: LocalArgumentsMap) =
     let refStr = sprintf "insert into %O" ref
-    let argumentsStr = sprintf ", arguments %s" (JsonConvert.SerializeObject arguments)
 
     let roleStr =
         match role with
         | RTRoot -> ""
         | RTRole role -> sprintf ", role %O" role.Ref
 
-    String.concat "" [ refStr; argumentsStr; roleStr ]
+    String.concat "" [ refStr; roleStr ]
 
 let private massInsertEntryComments (ref: ResolvedEntityRef) (role: RoleType) =
     let refStr = sprintf "mass insert into %O" ref
@@ -46,16 +54,20 @@ let private massInsertEntryComments (ref: ResolvedEntityRef) (role: RoleType) =
 
     String.concat "" [ refStr; roleStr ]
 
-let private updateEntryComments (ref: ResolvedEntityRef) (role: RoleType) (key: RowKey) (arguments: LocalArgumentsMap) =
+let private updateEntryComments
+    (ref: ResolvedEntityRef)
+    (role: RoleType)
+    (key: RowKey)
+    (_arguments: LocalArgumentsMap)
+    =
     let refStr = sprintf "update %O, id %O" ref key
-    let argumentsStr = sprintf ", arguments %s" (JsonConvert.SerializeObject arguments)
 
     let roleStr =
         match role with
         | RTRoot -> ""
         | RTRole role -> sprintf ", role %O" role.Ref
 
-    String.concat "" [ refStr; argumentsStr; roleStr ]
+    String.concat "" [ refStr; roleStr ]
 
 let private deleteEntryComments (ref: ResolvedEntityRef) (role: RoleType) (key: RowKey) =
     let refStr = sprintf "delete from %O, id %O" ref key
@@ -77,8 +89,8 @@ let private getRelatedEntriesComments (ref: ResolvedEntityRef) (role: RoleType) 
 
     String.concat "" [ refStr; roleStr ]
 
-let private commandComments (source: string) (role: RoleType) (arguments: RawArguments) =
-    let argumentsStr = sprintf ", arguments %s" (JsonConvert.SerializeObject arguments)
+let private commandComments (_source: string) (role: RoleType) (_arguments: RawArguments) =
+    let sourceStr = "run command"
 
     let roleStr =
         match role with
@@ -86,7 +98,7 @@ let private commandComments (source: string) (role: RoleType) (arguments: RawArg
         | RTRole role when role.CanRead -> ""
         | RTRole role -> sprintf ", role %O" role.Ref
 
-    String.concat "" [ source; argumentsStr; roleStr ]
+    String.concat "" [ sourceStr; roleStr ]
 
 type private BeforeTriggerError<'c> =
     | BEError of EntityErrorInfo
@@ -158,6 +170,55 @@ type EntitiesAPI(api: IOzmaDBAPI) =
         | None -> ()
         | Some maxSize -> ctx.ScheduleBeforeCommit "check_max_size" checkSizeQuota
 
+    // Foreign-key actions run inside PostgreSQL and don't pass through DeleteEntry.
+    let markCascades entityRef =
+        let visited = System.Collections.Generic.HashSet<ResolvedEntityRef>()
+
+        let invalidate entityRef =
+            match ctx.Layout.FindEntity entityRef with
+            | Some entity -> ctx.Changes.Invalidate entity.Root
+            | None -> ()
+
+        let rec visit entityRef =
+            if visited.Add entityRef then
+                match ctx.Layout.FindEntity entityRef with
+                | None -> ()
+                | Some entity ->
+                    for child in Map.keys entity.Children do
+                        visit child
+
+                    for KeyValue(field, action) in entity.ReferencingFields do
+                        match action with
+                        | RDACascade ->
+                            invalidate field.Entity
+                            visit field.Entity
+                        | RDASetNull
+                        | RDASetDefault -> invalidate field.Entity
+                        | RDANoAction -> ()
+
+        visit entityRef
+
+    let shouldElevateTrigger (ref: TriggerRef) =
+        match rctx.User.Effective.Type with
+        | RTRoot -> false
+        | RTRole roleInfo ->
+            match roleInfo.Role with
+            | Some role -> isTriggerPrivileged ref role
+            | None -> false
+
+    let withTriggerElevation (ref: TriggerRef) (f: unit -> Task<'a>) : Task<'a> =
+        task {
+            if shouldElevateTrigger ref then
+                let! result = rctx.PretendRole { AsRole = PRRoot } f
+
+                return
+                    match result with
+                    | Ok r -> r
+                    | Error _ -> failwith "Unexpected PretendRole error when elevating trigger"
+            else
+                return! f ()
+        }
+
     let runArgsTrigger
         (run: TriggerScript -> Task<ArgsTriggerResult>)
         (entityRef: ResolvedEntityRef)
@@ -174,30 +235,38 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
         rctx.RunWithSource(ESTrigger ref)
         <| fun () ->
-            task {
-                try
-                    match! run preparedTrigger.Script with
-                    | ATCancelled -> return Error(BECancelled())
-                    | ATUntouched -> return Ok args
-                    | ATTouched rawArgs ->
-                        let newArgs = convertEntityArguments entity rawArgs
-                        return Ok newArgs
-                with
-                | :? ArgumentCheckException as e when e.IsUserException ->
-                    logger.LogError(e, "Trigger {name} returned invalid arguments", ref)
+            withTriggerElevation ref
+            <| fun () ->
+                task {
+                    try
+                        match! run preparedTrigger.Script with
+                        | ATCancelled -> return Error(BECancelled())
+                        | ATUntouched -> return Ok args
+                        | ATTouched rawArgs ->
+                            let newArgs = convertEntityArguments entity rawArgs
+                            return Ok newArgs
+                    with
+                    | :? ArgumentCheckException as e when e.IsUserException ->
+                        logger.LogError(e, "Trigger {name} returned invalid arguments", ref)
 
-                    return
-                        Error
-                        <| BEError(
-                            EETrigger(trigger.Schema, trigger.Name, EEOperation(EOEExecution(UVEArgument e.Details)))
-                        )
-                | :? TriggerRunException as e when e.IsUserException ->
-                    logger.LogError(e, "Exception in trigger {name}", ref)
+                        return
+                            Error
+                            <| BEError(
+                                EETrigger(
+                                    trigger.Schema,
+                                    trigger.Name,
+                                    EEOperation(EOEExecution(UVEArgument e.Details))
+                                )
+                            )
+                    | :? TriggerRunException as e when e.IsUserException ->
+                        logger.LogError(e, "Exception in trigger {name}", ref)
 
-                    return
-                        Error
-                        <| BEError(EETrigger(trigger.Schema, trigger.Name, EEException(fullUserMessage e, e.UserData)))
-            }
+                        return
+                            Error
+                            <| BEError(
+                                EETrigger(trigger.Schema, trigger.Name, EEException(fullUserMessage e, e.UserData))
+                            )
+                }
 
     let runAfterTrigger
         (run: TriggerScript -> Task)
@@ -213,15 +282,17 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
         rctx.RunWithSource(ESTrigger ref)
         <| fun () ->
-            task {
-                try
-                    do! run preparedTrigger.Script
-                    return Ok()
-                with :? TriggerRunException as ex when ex.IsUserException ->
-                    logger.LogError(ex, "Exception in trigger {name}", ref)
-                    let str = fullUserMessage ex
-                    return Error <| EETrigger(ref.Schema, ref.Name, EEException(str, ex.UserData))
-            }
+            withTriggerElevation ref
+            <| fun () ->
+                task {
+                    try
+                        do! run preparedTrigger.Script
+                        return Ok()
+                    with :? TriggerRunException as ex when ex.IsUserException ->
+                        logger.LogError(ex, "Exception in trigger {name}", ref)
+                        let str = fullUserMessage ex
+                        return Error <| EETrigger(ref.Schema, ref.Name, EEException(str, ex.UserData))
+                }
 
     let applyInsertTriggerBefore
         (entityRef: ResolvedEntityRef)
@@ -409,6 +480,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                     let! newIds =
                                         insertEntries
                                             query
+                                            ctx.Changes
                                             rctx.GlobalArguments
                                             ctx.Layout
                                             (getWriteRole rctx.User.Effective.Type)
@@ -434,7 +506,17 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                             afterTriggers
                                     with
                                     | Error e -> return Error { Inner = e; Operation = i }
-                                    | Ok() -> return Ok resp
+                                    | Ok() ->
+                                        do!
+                                            scheduleRowTimeTriggers
+                                                query
+                                                ctx.Layout
+                                                ctx.Triggers
+                                                req.Entity
+                                                newId
+                                                ctx.CancellationToken
+
+                                        return Ok resp
                             }
 
                         let convertOne (i, rowArgs) =
@@ -469,6 +551,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                         let! newIds =
                                             insertEntries
                                                 query
+                                                ctx.Changes
                                                 rctx.GlobalArguments
                                                 ctx.Layout
                                                 (getWriteRole rctx.User.Effective.Type)
@@ -479,6 +562,16 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
                                         let responses =
                                             Array.map (fun id -> { Id = Some id }: InsertEntryResponse) newIds
+
+                                        for id in newIds do
+                                            do!
+                                                scheduleRowTimeTriggers
+                                                    query
+                                                    ctx.Layout
+                                                    ctx.Triggers
+                                                    req.Entity
+                                                    id
+                                                    ctx.CancellationToken
 
                                         for (reqArgs, resp) in Seq.zip req.Entries responses do
                                             let singleReq =
@@ -563,6 +656,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                 let! (id, subEntityRef) =
                                     updateEntry
                                         query
+                                        ctx.Changes
                                         rctx.GlobalArguments
                                         ctx.Layout
                                         (getWriteRole rctx.User.Effective.Type)
@@ -587,7 +681,18 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                                 match!
                                     Seq.foldResultTask (applyUpdateTriggerAfter req.Entity id args) () afterTriggers
                                 with
-                                | Ok() -> return Ok resp
+                                | Ok() ->
+                                    do!
+                                        scheduleUpdatedRowTimeTriggers
+                                            query
+                                            ctx.Layout
+                                            ctx.Triggers
+                                            subEntityRef
+                                            id
+                                            (Map.keys args |> Set.ofSeq)
+                                            ctx.CancellationToken
+
+                                    return Ok resp
                                 | Error e -> return Error e
                     with
                     | :? ArgumentCheckException as e when e.IsUserException ->
@@ -626,6 +731,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                             let! id =
                                 deleteEntry
                                     query
+                                    (Some ctx.Changes)
                                     rctx.GlobalArguments
                                     ctx.Layout
                                     (getWriteRole rctx.User.Effective.Type)
@@ -636,6 +742,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
                             let resp = { Id = id }: DeleteEntryResponse
                             do! logAPIResponse rctx "deleteEntry" req resp
+                            markCascades req.Entity
 
                             if entity.TriggersMigration then
                                 ctx.ScheduleMigration()
@@ -644,7 +751,17 @@ type EntitiesAPI(api: IOzmaDBAPI) =
 
                             match! Seq.foldResultTask (applyDeleteTriggerAfter req.Entity) () afterTriggers with
                             | Error e -> return Error e
-                            | Ok() -> return Ok()
+                            | Ok() ->
+                                do!
+                                    removeRowTimeTriggers
+                                        query
+                                        ctx.Layout
+                                        ctx.Triggers
+                                        req.Entity
+                                        id
+                                        ctx.CancellationToken
+
+                                return Ok()
                     with
                     | :? ArgumentCheckException as e when e.IsUserException ->
                         logger.LogError(e, "Invalid arguments for entity delete")
@@ -719,9 +836,10 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                     let! cmd = ctx.GetAnonymousCommand rctx.IsPrivileged req.Command
                     let comments = commandComments req.Command rctx.User.Effective.Type req.Args
 
-                    do!
+                    let! effect =
                         executeCommand
                             query
+                            ctx.Changes
                             ctx.Triggers
                             rctx.GlobalArguments
                             ctx.Layout
@@ -736,6 +854,15 @@ type EntitiesAPI(api: IOzmaDBAPI) =
                             usedEntity.Children |> Map.values |> Seq.exists f
 
                         let entity = ctx.Layout.FindEntity entityRef |> Option.get
+
+                        if
+                            effect = UnknownChanges
+                            && anyChildren (fun ent -> ent.Insert || ent.Update || ent.Delete)
+                        then
+                            ctx.Changes.Invalidate entity.Root
+
+                        if effect <> NoChanges && anyChildren (fun ent -> ent.Delete) then
+                            markCascades entityRef
 
                         if
                             entity.TriggersMigration

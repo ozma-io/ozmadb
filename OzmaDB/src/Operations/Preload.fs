@@ -12,6 +12,7 @@ open FSharpPlus
 open System.Security.Cryptography
 
 open OzmaDB.OzmaUtils
+open OzmaDB.Operations.UserDefinedDDL
 open OzmaDB.SQL.Meta
 open OzmaDB.SQL.Migration
 open OzmaDB.OzmaQL.AST
@@ -678,7 +679,12 @@ let initialMigratePreload
         let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
         let currentSystemMeta = filterPreloadedMeta preload currentMeta
 
-        let systemMigration = planDatabaseMigration currentSystemMeta newSystemMeta
+        let! protectedFunctions = getProtectedUserFunctions conn cancellationToken
+
+        let planMigration current wanted =
+            planDatabaseMigration current wanted |> protectUserFunctions protectedFunctions
+
+        let systemMigration = planMigration currentSystemMeta newSystemMeta
         let! _ = migrateDatabase conn.Connection.Query systemMigration cancellationToken
 
         // Second migration shouldn't produce any changes.
@@ -686,7 +692,7 @@ let initialMigratePreload
             task {
                 let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
                 let currentSystemMeta = filterPreloadedMeta preload currentMeta
-                let systemMigration = planDatabaseMigration currentSystemMeta newSystemMeta
+                let systemMigration = planMigration currentSystemMeta newSystemMeta
 
                 if Array.isEmpty systemMigration then
                     return true
@@ -792,7 +798,7 @@ let initialMigratePreload
             { filterUserMeta preload currentMeta with
                 Extensions = newSystemMeta.Extensions }
 
-        let userMigration = planDatabaseMigration currentUserMeta newUserMeta
+        let userMigration = planMigration currentUserMeta newUserMeta
         let! _ = migrateDatabase conn.Connection.Query userMigration cancellationToken
 
         // Second migration shouldn't produce any changes.
@@ -800,7 +806,7 @@ let initialMigratePreload
             task {
                 let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
                 let currentUserMeta = filterUserMeta preload currentMeta
-                let systemMigration = planDatabaseMigration currentUserMeta newUserMeta
+                let systemMigration = planMigration currentUserMeta newUserMeta
 
                 if Array.isEmpty systemMigration then
                     return true
@@ -813,5 +819,10 @@ let initialMigratePreload
 
         assert (Task.awaitSync <| sanityCheck ())
 
-        return (not <| updateResultIsEmpty fullUpdate, layout, newUserMeta)
+        let! restored = restoreMissingUserFunctions conn cancellationToken
+
+        if restored > 0 then
+            logger.LogInformation("Restored {Count} missing registered SQL functions", restored)
+
+        return (restored > 0 || not (updateResultIsEmpty fullUpdate), layout, newUserMeta)
     }

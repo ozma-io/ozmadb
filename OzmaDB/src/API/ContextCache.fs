@@ -4,6 +4,9 @@ open FSharpPlus
 open System
 open System.Reflection
 open System.Data
+open System.Diagnostics
+open System.Collections.Concurrent
+open System.Runtime.CompilerServices
 open System.IO
 open System.Linq
 open Microsoft.EntityFrameworkCore
@@ -26,6 +29,8 @@ open OzmaDB.Layout.Resolve
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Compile
 open OzmaDB.Permissions.Types
+open OzmaDB.Permissions.Apply
+open OzmaDB.Permissions.View
 open OzmaDB.Permissions.Schema
 open OzmaDB.Permissions.Resolve
 open OzmaDB.Attributes.Schema
@@ -59,12 +64,37 @@ open OzmaDB.SQL.Migration
 
 module SQL = OzmaDB.SQL.AST
 module SQL = OzmaDB.SQL.DDL
+module SQL = OzmaDB.SQL.Typecheck
 
 open OzmaDB.JavaScript.Runtime
+open OzmaDB.Operations.UserDefinedDDL
 open OzmaDB.Operations.Preload
 open OzmaDB.Operations.Command
 open OzmaDB.API.Types
 open OzmaDB.API.JavaScript
+
+let private loadPgFunctions
+    (transaction: DatabaseTransaction)
+    (cancellationToken: CancellationToken)
+    : Task<SQL.PgFunctions> =
+    task {
+        use pg = createPgCatalogContext transaction
+        let! procs = pg.GetPgCatalogFunctions(cancellationToken)
+        let! safeFunctions = pg.GetSafePgCatalogFunctionNames(cancellationToken)
+
+        let! userFunctions =
+            transaction.System.UserFunctions
+                .Where(fun func -> func.Enabled)
+                .Select(fun func -> func.Name)
+                .ToListAsync(cancellationToken)
+
+        let functions: SQL.PgFunctions =
+            { Signatures = SQL.buildPgCatalogFunctions procs
+              // User functions are registered by an administrator to be called from queries.
+              Unprivileged = Seq.append safeFunctions userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
+
+        return functions
+    }
 
 type ContextException(details: GenericErrorInfo, innerException: exn) =
     inherit UserException(details.LogMessage, innerException, true)
@@ -86,12 +116,190 @@ type private AnonymousCommand =
 
 let private databaseField = "DatabaseVersion"
 let private versionField = "StateVersion"
+// Capacity of the anonymous user view / command caches.
+let private anonymousCacheCapacity = 1024
+
+// How long we trust a previously read state version before checking the database again.
+// Verifying it costs a separate transaction and a round trip on every single request, while
+// migrations are rare and `GetCache` already tolerates racing with them.
+let private versionCheckInterval = TimeSpan.FromMilliseconds 500.0
 let private fallbackVersion = 0
 let private migrationLockNumber = 0
 let private migrationLockParams = Map.singleton 0 (SQL.VInt migrationLockNumber)
 
 let private assemblyId =
     Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId
+
+type private MigrationMode =
+    | MMCommit
+    | MMDryRun of DryRunMode
+
+// Everything a validated migration produces that is needed to commit it.
+[<NoEquality; NoComparison>]
+type private ValidatedMigration =
+    { Layout: Layout
+      Migration: MigrationPlan
+      WantedUserMeta: SQL.DatabaseMeta
+      JSEngines: RuntimeLocal<OzmaJSEngine>
+      Actions: ResolvedActions
+      Triggers: OzmaDB.Triggers.Types.ResolvedTriggers
+      MergedTriggers: MergedTriggers
+      SourceUserViews: SourceUserViews
+      MergedAttrs: MergedDefaultAttributes
+      UserViews: UserViews
+      Permissions: Permissions
+      CheckedPrefetchedUserViews: PrefetchedUserViews
+      // Objects that would be broken and are not allowed to be; filled only in dry-run mode.
+      BrokenObjects: (string * exn) list }
+
+// Mirrors the `checkBroken*` traversals from `Operations.Preload`.
+let private collectBrokenObjects
+    (layout: Layout)
+    (actions: PreparedActions)
+    (triggers: PreparedTriggers)
+    (attrs: OzmaDB.Attributes.Types.DefaultAttributes)
+    (userViews: UserViews)
+    (perms: Permissions)
+    : (string * exn) list =
+    [ for KeyValue(schemaName, schema) in layout.Schemas do
+          for KeyValue(entityName, entity) in schema.Entities do
+              for KeyValue(compName, maybeComputedField) in entity.ComputedFields do
+                  match maybeComputedField with
+                  | Error err when not err.AllowBroken ->
+                      let ref: ResolvedFieldRef =
+                          { Entity =
+                              { Schema = schemaName
+                                Name = entityName }
+                            Name = compName }
+
+                      yield (sprintf "Computed field %O" ref, err.Error)
+                  | _ -> ()
+
+      for KeyValue(schemaName, schema) in attrs.Schemas do
+          for KeyValue(attrsSchemaName, attrsSchema) in schema.Schemas do
+              for KeyValue(attrsEntityName, attrsEntity) in attrsSchema.Entities do
+                  for KeyValue(attrsFieldName, maybeAttr) in attrsEntity.Fields do
+                      match maybeAttr with
+                      | Error err when not err.AllowBroken ->
+                          let ref: ResolvedFieldRef =
+                              { Entity =
+                                  { Schema = attrsSchemaName
+                                    Name = attrsEntityName }
+                                Name = attrsFieldName }
+
+                          yield (sprintf "Default attributes from %O for field %O" schemaName ref, err.Error)
+                      | _ -> ()
+
+      for KeyValue(schemaName, schema) in actions.Schemas do
+          for KeyValue(actionName, maybeAction) in schema.Actions do
+              match maybeAction with
+              | Error err when not err.AllowBroken ->
+                  let ref: ActionRef =
+                      { Schema = schemaName
+                        Name = actionName }
+
+                  yield (sprintf "Action %O" ref, err.Error)
+              | _ -> ()
+
+      for KeyValue(schemaName, schema) in triggers.Schemas do
+          for KeyValue(triggerSchemaName, triggersSchema) in schema.Schemas do
+              for KeyValue(triggerEntityName, triggersEntity) in triggersSchema.Entities do
+                  for KeyValue(triggerName, maybeTrigger) in triggersEntity.Triggers do
+                      match maybeTrigger with
+                      | Error err when not err.AllowBroken ->
+                          let ref: OzmaDB.Triggers.Types.TriggerRef =
+                              { Schema = schemaName
+                                Entity =
+                                  { Schema = triggerSchemaName
+                                    Name = triggerEntityName }
+                                Name = triggerName }
+
+                          yield (sprintf "Trigger %O" ref, err.Error)
+                      | _ -> ()
+
+      for KeyValue(schemaName, maybeSchema) in userViews.Schemas do
+          match maybeSchema with
+          | Ok schema ->
+              for KeyValue(uvName, maybeUv) in schema.UserViews do
+                  match maybeUv with
+                  | Error err when not err.AllowBroken ->
+                      let ref: ResolvedUserViewRef = { Schema = schemaName; Name = uvName }
+                      yield (sprintf "User view %O" ref, err.Error)
+                  | _ -> ()
+          | Error err when not err.AllowBroken ->
+              yield (sprintf "User view generator for schema %O" schemaName, err.Error)
+          | _ -> ()
+
+      for KeyValue(schemaName, schema) in perms.Schemas do
+          for KeyValue(roleName, maybeRole) in schema.Roles do
+              let roleRef: ResolvedRoleRef = { Schema = schemaName; Name = roleName }
+
+              match maybeRole with
+              | Ok role ->
+                  for KeyValue(allowedSchemaName, allowedSchema) in role.Permissions.Schemas do
+                      for KeyValue(allowedEntityName, maybeEntity) in allowedSchema.Entities do
+                          let entityRef: ResolvedEntityRef =
+                              { Schema = allowedSchemaName
+                                Name = allowedEntityName }
+
+                          let name = sprintf "Role %O for entity %O" roleRef entityRef
+
+                          match maybeEntity with
+                          | Ok entity ->
+                              match entity.Insert with
+                              | Error e when not entity.AllowBroken -> yield (name, e)
+                              | _ -> ()
+
+                              match entity.Delete with
+                              | Error e when not entity.AllowBroken -> yield (name, e)
+                              | _ -> ()
+                          | Error err when not err.AllowBroken -> yield (name, err.Error)
+                          | _ -> ()
+              | Error err when not err.AllowBroken -> yield (sprintf "Role %O" roleRef, err.Error)
+              | _ -> () ]
+
+let private isLockTimeout (e: exn) =
+    let rec go (e: exn) =
+        match e with
+        | null -> false
+        | :? PostgresException as pe when pe.SqlState = "55P03" -> true
+        | _ -> go e.InnerException
+
+    go e
+
+let private isResolveError (e: exn) =
+    match e with
+    | :? ResolveLayoutException
+    | :? ResolveModulesException
+    | :? JavaScriptRuntimeException
+    | :? ResolveActionsException
+    | :? ActionRunException
+    | :? ResolveTriggersException
+    | :? TriggerRunException
+    | :? UserViewGenerateException
+    | :? ParseAttributesException
+    | :? ResolveAttributesException
+    | :? UserViewResolveException
+    | :? ResolvePermissionsException
+    | :? UserViewDryRunException -> true
+    | _ -> false
+
+let private migrationErrorItem (e: exn) : ValidateErrorItem =
+    let (kind, message) =
+        match e with
+        | _ when isLockTimeout e -> (VEKLockTimeout, fullUserMessage e)
+        | :? ContextException as ce ->
+            match ce.Details with
+            | GEMigrationConflict -> (VEKMigrationConflict, ce.Details.LogMessage)
+            | _ when isResolveError ce.InnerException -> (VEKResolve, ce.Details.LogMessage)
+            | _ -> (VEKMigration, ce.Details.LogMessage)
+        | _ -> (VEKMigration, fullUserMessage e)
+
+    { Message = message
+      Kind = kind
+      Line = None
+      Column = None
+      Path = None }
 
 [<NoEquality; NoComparison>]
 type private CachedContext =
@@ -106,11 +314,19 @@ type private CachedContext =
       Triggers: MergedTriggers
       TriggerScripts: RuntimeLocal<PreparedTriggers>
       SystemViews: SourceUserViews
-      UserMeta: SQL.DatabaseMeta }
+      UserMeta: SQL.DatabaseMeta
+      PgFunctions: SQL.PgFunctions }
 
 [<NoEquality; NoComparison>]
 type private CachedState =
     { Version: int; Context: CachedContext }
+
+// Memoized role-restricted views for one compiled user view, tied to the layout they were
+// computed against.
+type private RoleViewEntry(layout: Layout) =
+    let views = ConcurrentDictionary<ResolvedRoleRef, CompiledViewExpr>()
+    member this.Layout = layout
+    member this.Views = views
 
 let instanceIsInitialized (conn: DatabaseTransaction) =
     task {
@@ -132,18 +348,21 @@ type ContextCacheParams =
       AllowAutoMark: bool
       Preload: HashedPreload
       ConnectionString: string
-      EventLogger: EventLogger }
+      EventLogger: EventLogger
+      JSHostSettings: JSHostSettings }
 
-type ContextCacheStore(cacheParams: ContextCacheParams) =
+type ContextCacheStore(cacheParams: ContextCacheParams, realtime: Realtime.Feed) =
     let preload = cacheParams.Preload.Preload
     let logger = cacheParams.LoggerFactory.CreateLogger<ContextCacheStore>()
-    // FIXME: random values. Also we want to move these somewhere else, too much logic in this class.
+    // A miss here means recompiling the query from scratch, which is by far the most
+    // expensive thing we can do per request, so keep the cache generous.
+    // FIXME: move these to configuration, too much logic in this class.
     let anonymousViewsCache =
         FluidCache<AnonymousUserView>(
-            64,
+            anonymousCacheCapacity,
             TimeSpan.FromSeconds(0.0),
             TimeSpan.FromSeconds(600.0),
-            fun () -> DateTime.Now
+            fun () -> DateTime.UtcNow
         )
 
     let anonymousViewsIndex =
@@ -151,14 +370,43 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
     let anonymousCommandsCache =
         FluidCache<AnonymousCommand>(
-            64,
+            anonymousCacheCapacity,
             TimeSpan.FromSeconds(0.0),
             TimeSpan.FromSeconds(600.0),
-            fun () -> DateTime.Now
+            fun () -> DateTime.UtcNow
         )
 
     let anonymousCommandsIndex =
         anonymousCommandsCache.AddIndex("byQuery", (fun uv -> uv.Query))
+
+    // Restricting a compiled view to a role rewrites the whole query AST and is pure in
+    // (view, layout, role), yet it used to run on every single request. Key the memo on the
+    // identity of the compiled view object; those are rebuilt whenever the cached state changes.
+    // The layout is stored alongside and compared by reference as a belt-and-braces check, so a
+    // view that somehow outlived its layout can never be served with stale permissions.
+    // The table holds its keys weakly: entries die together with the views they belong to.
+    let roleViewsCache = ConditionalWeakTable<CompiledViewExpr, RoleViewEntry>()
+
+    let getRoleView (layout: Layout) (compiled: CompiledViewExpr) (roleRef: ResolvedRoleRef) (role: ResolvedRole) =
+        let entry = roleViewsCache.GetValue(compiled, (fun _ -> RoleViewEntry(layout)))
+
+        if not <| obj.ReferenceEquals(entry.Layout, layout) then
+            // Should not happen, but never serve a view restricted against a different layout.
+            let appliedDb = applyPermissions layout role compiled.UsedDatabase
+            applyRoleViewExpr layout appliedDb compiled
+        else
+            match entry.Views.TryGetValue roleRef with
+            | (true, applied) ->
+                OzmaDB.Metrics.roleViewCacheHit ()
+                applied
+            | (false, _) ->
+                OzmaDB.Metrics.roleViewCacheMiss ()
+                // Deliberately not memoizing failures: applying permissions raises when access is
+                // denied, and that check has to run again on the next request.
+                let appliedDb = applyPermissions layout role compiled.UsedDatabase
+                let applied = applyRoleViewExpr layout appliedDb compiled
+                entry.Views.[roleRef] <- applied
+                applied
 
     let clearCaches () =
         anonymousViewsCache.Clear()
@@ -191,6 +439,171 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         let pristineSchemas = Map.map mapOne schemas
 
         { Schemas = pristineSchemas }
+
+    let userFunctionsTableQuery =
+        """
+{
+    $schema reference(public.schemas) null @{
+        caption = { schema: 'admin', message: 'Schema' }
+    }
+}:
+select
+    @type = 'table',
+    @title = { schema: 'admin', message: 'User Functions' },
+    @disable_auto_save = true,
+    @show_argument_button = true,
+
+    signature @{
+        column_width = 150
+    },
+    name @{
+        column_width = 220
+    },
+    schema_id @{
+        visible = $schema is null,
+        default_value = $schema
+    },
+    priority @{
+        column_width = 70
+    },
+    enabled @{
+        column_width = 70
+    },
+    ddl @{
+        column_width = 550,
+        control_height = 250
+    },
+    id @{
+        column_width = 50,
+        text_align = 'center'
+    }
+from
+    public.user_functions
+where
+    $schema is null or schema_id = $schema
+order by
+    id
+for insert into
+    public.user_functions
+"""
+
+    let userTypesTableQuery =
+        """
+{
+    $schema reference(public.schemas) null @{
+        caption = { schema: 'admin', message: 'Schema' }
+    }
+}:
+select
+    @type = 'table',
+    @title = { schema: 'admin', message: 'User Types' },
+    @disable_auto_save = true,
+    @show_argument_button = true,
+
+    name @{
+        column_width = 220
+    },
+    schema_id @{
+        visible = $schema is null,
+        default_value = $schema
+    },
+    priority @{
+        column_width = 70
+    },
+    enabled @{
+        column_width = 70
+    },
+    ddl @{
+        column_width = 550,
+        control_height = 250
+    },
+    id @{
+        column_width = 50,
+        text_align = 'center'
+    }
+from
+    public.user_types
+where
+    $schema is null or schema_id = $schema
+order by
+    id
+for insert into
+    public.user_types
+"""
+
+    let schemaFormInsertionBlock =
+        """
+    {
+        ref: &admin.user_functions_table,
+        args: { schema: $id }
+    } as user_functions @{
+        control = 'user_view',
+        form_block = 0,
+    },
+    {
+        ref: &admin.user_types_table,
+        args: { schema: $id }
+    } as user_types @{
+        control = 'user_view',
+        form_block = 0,
+    },
+"""
+
+    let ensureSchemaFormLists (query: string) : string =
+        if query.Contains("as user_functions") && query.Contains("as user_types") then
+            query
+        else
+            let marker =
+                """    {
+        ref: &admin.user_view_generators_table,"""
+
+            let idx = query.IndexOf(marker, StringComparison.Ordinal)
+
+            if idx < 0 then
+                query
+            else
+                query.Insert(idx, schemaFormInsertionBlock)
+
+    let upsertBuiltinViewIfMissing
+        (viewName: string)
+        (query: string)
+        (views: Map<UserViewName, SourceUserView>)
+        : Map<UserViewName, SourceUserView> =
+        let key = OzmaQLName viewName
+
+        match Map.tryFind key views with
+        | Some _ -> views
+        | None -> Map.add key { AllowBroken = false; Query = query } views
+
+    let upgradeSystemAdminViews (views: SourceUserViews) : SourceUserViews =
+        let adminName = OzmaQLName "admin"
+
+        match Map.tryFind adminName views.Schemas with
+        | None -> views
+        | Some adminSchema ->
+            let schemaFormName = OzmaQLName "schema_form"
+
+            let viewsWithTables =
+                adminSchema.UserViews
+                |> upsertBuiltinViewIfMissing "user_functions_table" userFunctionsTableQuery
+                |> upsertBuiltinViewIfMissing "user_types_table" userTypesTableQuery
+
+            let upgradedViews =
+                match Map.tryFind schemaFormName viewsWithTables with
+                | None -> viewsWithTables
+                | Some schemaForm ->
+                    let upgradedSchemaForm =
+                        { schemaForm with
+                            Query = ensureSchemaFormLists schemaForm.Query }
+
+                    Map.add schemaFormName upgradedSchemaForm viewsWithTables
+
+            let upgradedSchema =
+                { adminSchema with
+                    UserViews = upgradedViews }
+
+            { views with
+                Schemas = Map.add adminName upgradedSchema views.Schemas }
 
     let filterUserLayout (layout: Layout) : Layout =
         { Schemas = filterUserSchemas preload layout.Schemas
@@ -226,7 +639,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         openAndCheckTransaction
             cacheParams.LoggerFactory
             cacheParams.ConnectionString
-            IsolationLevel.Serializable
+            IsolationLevel.ReadCommitted
             cancellationToken
             (fun ts -> getCurrentVersion ts cancellationToken)
 
@@ -302,7 +715,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                 { Files = files
                   SearchPath = seq { moduleDirectory } }
 
-            OzmaJSEngine(runtime, env))
+            OzmaJSEngine(runtime, env, cacheParams.JSHostSettings))
 
     let rec finishColdRebuild
         (transaction: DatabaseTransaction)
@@ -313,6 +726,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         : Task<CachedState> =
         task {
             let runtime = jsRuntimes.Get()
+            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
             try
                 let! (currentVersion,
@@ -327,10 +741,11 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                     task {
                         try
                             let systemViews = preloadUserViews preload
-                            let! sourceViews = buildSchemaUserViews transaction.System None cancellationToken
+                            let! sourceViewsRaw = buildSchemaUserViews transaction.System None cancellationToken
+                            let sourceViewsRaw = upgradeSystemAdminViews sourceViewsRaw
 
                             let sourceViews =
-                                { Schemas = Map.union systemViews.Schemas sourceViews.Schemas }: SourceUserViews
+                                { Schemas = Map.union systemViews.Schemas sourceViewsRaw.Schemas }: SourceUserViews
 
                             let! sourceModules = buildSchemaModules transaction.System None cancellationToken
                             let modules = resolveModules layout sourceModules true
@@ -385,7 +800,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                     defaultAttrs
                                     cancellationToken
 
-                            let userViews = resolveUserViews layout mergedAttrs true generatedViews
+                            let userViews = resolveUserViews layout mergedAttrs true generatedViews pgFunctions
 
                             let jsEngine = jsEngines.GetValue runtime
 
@@ -492,7 +907,8 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                               UserViews = prefetchedViews
                               Domains = domains
                               SystemViews = systemViews
-                              UserMeta = userMeta }
+                              UserMeta = userMeta
+                              PgFunctions = pgFunctions }
 
                         return
                             { Version = currentVersion
@@ -591,7 +1007,8 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                         let triggers = resolveTriggers layout false sourceTriggers
                         let mergedTriggers = mergeTriggers layout triggers
 
-                        let! sourceUvs = buildSchemaUserViews transaction.System None cancellationToken
+                        let! sourceUvsRaw = buildSchemaUserViews transaction.System None cancellationToken
+                        let sourceUvs = upgradeSystemAdminViews sourceUvsRaw
 
                         let! sourceAttrs = buildSchemaAttributes transaction.System None cancellationToken
                         let parsedAttrs = parseAttributes false sourceAttrs
@@ -601,8 +1018,10 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
                         let mergedAttrs = mergeDefaultAttributes layout defaultAttrs
 
+                        let! pgFunctions = loadPgFunctions transaction cancellationToken
+
                         let userViews =
-                            resolveUserViews layout mergedAttrs false (passthruGeneratedUserViews sourceUvs)
+                            resolveUserViews layout mergedAttrs false (passthruGeneratedUserViews sourceUvs) pgFunctions
 
                         // To dry-run user views we need to stop the transaction.
                         let! _ = transaction.Rollback()
@@ -638,6 +1057,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                     let! sourceActions = buildSchemaActions transaction.System None cancellationToken
                     let! sourcePermissions = buildSchemaPermissions transaction.System None cancellationToken
                     let! userMeta = buildUserDatabaseMeta transaction preload cancellationToken
+                    let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                     let! _ = transaction.Commit cancellationToken
 
@@ -687,7 +1107,8 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                           UserViews = prefetchedViews
                           Domains = domains
                           SystemViews = systemViews
-                          UserMeta = userMeta }
+                          UserMeta = userMeta
+                          PgFunctions = pgFunctions }
 
                     return
                         Some
@@ -699,6 +1120,17 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         }
 
     let mutable cachedState: CachedState option = None
+    // Stopwatch timestamp of the last time the state version was actually read from the database.
+    let mutable lastVersionCheck = 0L
+
+    let openConnection (cancellationToken: CancellationToken) : Task<DatabaseConnection> =
+        task {
+            let connection =
+                new DatabaseConnection(cacheParams.LoggerFactory, cacheParams.ConnectionString)
+
+            do! connection.OpenAsync cancellationToken
+            return connection
+        }
     // Used to detect simultaneous migrations.
     let cachedStateLock = new SemaphoreSlim 1
 
@@ -727,6 +1159,16 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
     let rec getCachedState (cancellationToken: CancellationToken) : Task<DatabaseConnection * CachedState> =
         task {
+            match cachedState with
+            | Some oldState when Stopwatch.GetElapsedTime lastVersionCheck < versionCheckInterval ->
+                // The version was checked recently enough; skip the extra transaction entirely.
+                let! connection = openConnection cancellationToken
+                return (connection, oldState)
+            | _ -> return! getCachedStateChecked cancellationToken
+        }
+
+    and getCachedStateChecked (cancellationToken: CancellationToken) : Task<DatabaseConnection * CachedState> =
+        task {
             let! (transaction, ret) = openAndGetCurrentVersion cancellationToken
 
             match (cachedState, ret) with
@@ -737,7 +1179,14 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                         task {
                             let! databaseVersion = getDatabaseVersion transaction cancellationToken
 
-                            if databaseVersion = Some currentDatabaseVersion then
+                            // A warm start skips migrations unless the registry needs repair under the migration lock.
+                            let! needsMigration =
+                                if databaseVersion = Some currentDatabaseVersion then
+                                    hasMissingUserFunctions transaction cancellationToken
+                                else
+                                    Task.FromResult true
+
+                            if not needsMigration then
                                 match! rebuildFromDatabase transaction ver cancellationToken with
                                 | None -> ()
                                 | Some newState -> cachedState <- Some newState
@@ -761,10 +1210,12 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                 | Some newState ->
                                     clearCaches ()
                                     cachedState <- Some newState
+                                    realtime.Migrate(newState.Version)
                             }
 
                     return! getCachedState cancellationToken
                 else
+                    lastVersionCheck <- Stopwatch.GetTimestamp()
                     do! (transaction :> IAsyncDisposable).DisposeAsync()
                     return (transaction.Connection, oldState)
             | (_, None)
@@ -780,6 +1231,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                             | Some newState ->
                                 clearCaches ()
                                 cachedState <- Some newState
+                                realtime.Migrate(newState.Version)
                         }
 
                 return! getCachedState cancellationToken
@@ -801,7 +1253,9 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
             // We get the cached state in a separate transaction to minimize locking.
             // This can lead to races with database migrations, but it should only lead to
             // rare errors and no permission issues.
-            let! (connection, oldState) = getCachedState initialCancellationToken
+            let! (connection, oldState) =
+                OzmaDB.Metrics.measureStageTask "state" (fun () -> getCachedState initialCancellationToken)
+
             let! transaction = DatabaseTransaction.Begin(connection)
 
             try
@@ -824,53 +1278,112 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
                 let mutable cancellationToken = initialCancellationToken
                 let mutable commitCancellationToken = initialCancellationToken
+                let mutable hasExternalEffects = false
 
-                let migrate () =
+                let acquireMigrationLock () =
                     task {
-                        let! localSuccess = cachedStateLock.WaitAsync(0)
+                        match!
+                            transaction.Connection.Query.ExecuteValueQuery
+                                "SELECT pg_try_advisory_xact_lock(@0)"
+                                migrationLockParams
+                                cancellationToken
+                        with
+                        | None -> failwith "Impossible"
+                        | Some(lockName, lockRet, SQL.VBool true) -> ()
+                        | _ -> raise <| ContextException(GEMigrationConflict)
+                    }
 
-                        if not localSuccess then
-                            raise <| ContextException(GEMigrationConflict)
+                let validateMigration (mode: MigrationMode) : Task<ValidatedMigration> =
+                    task {
+                        // The commit path behaves exactly as before; a dry run resolves with broken objects
+                        // allowed to collect all of them, and never marks them.
+                        let (allowBroken, markBroken) =
+                            match mode with
+                            | MMCommit -> (forceAllowBroken, forceAllowBroken)
+                            | MMDryRun _ -> (true, false)
 
-                        try
-                            match!
-                                transaction.Connection.Query.ExecuteValueQuery
-                                    "SELECT pg_try_advisory_xact_lock(@0)"
-                                    migrationLockParams
+                        let executeDDL =
+                            match mode with
+                            | MMCommit
+                            | MMDryRun DRFull -> true
+                            | MMDryRun DRPlan -> false
+
+                        let runViews =
+                            match mode with
+                            | MMCommit -> not forceAllowBroken
+                            | MMDryRun DRFull -> true
+                            | MMDryRun DRPlan -> false
+
+                        match mode with
+                        | MMCommit -> logger.LogInformation("Starting migration")
+                        | MMDryRun _ -> logger.LogInformation("Starting migration dry run")
+
+                        if mode = MMDryRun DRFull then
+                            let! _ =
+                                transaction.Connection.Query.ExecuteNonQuery
+                                    "SET LOCAL lock_timeout = '2s'"
+                                    Map.empty
                                     cancellationToken
-                            with
-                            | None -> failwith "Impossible"
-                            | Some(lockName, lockRet, SQL.VBool true) -> ()
-                            | _ -> raise <| ContextException(GEMigrationConflict)
 
-                            logger.LogInformation("Starting migration")
-                            // Careful here not to evaluate user views before we do migration.
+                            // Bounds every statement of the dry run, as it holds the locks until the request ends.
+                            let! _ =
+                                transaction.Connection.Query.ExecuteNonQuery
+                                    "SET LOCAL statement_timeout = '30s'"
+                                    Map.empty
+                                    cancellationToken
 
-                            let! sourceLayout = buildSchemaLayout transaction.System None cancellationToken
-                            let sourceLayout = applyHiddenLayoutData sourceLayout (preloadLayout preload)
+                            ()
 
-                            if not <| preloadLayoutIsUnchanged sourceLayout preload then
-                                raise <| ContextException(GEMigration("Cannot modify preloaded layout"))
+                        // Careful here not to evaluate user views before we do migration.
 
-                            let layout =
-                                try
-                                    resolveLayout forceAllowBroken sourceLayout
-                                with :? ResolveLayoutException as e when e.IsUserException ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve layout: " + fullUserMessage e),
-                                        e
-                                    )
+                        let! sourceLayout = buildSchemaLayout transaction.System None cancellationToken
+                        let sourceLayout = applyHiddenLayoutData sourceLayout (preloadLayout preload)
 
-                            if forceAllowBroken then
-                                do! checkBrokenLayout logger true preload transaction layout cancellationToken
+                        if not <| preloadLayoutIsUnchanged sourceLayout preload then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded layout"))
 
-                            // Actually migrate.
-                            let (newAssertions, wantedUserMeta) =
-                                buildFullLayoutMeta layout (filterUserLayout layout)
+                        let layout =
+                            try
+                                resolveLayout allowBroken sourceLayout
+                            with :? ResolveLayoutException as e when e.IsUserException ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve layout: " + fullUserMessage e), e)
 
-                            let migration = planDatabaseMigration oldState.Context.UserMeta wantedUserMeta
+                        if markBroken then
+                            do! checkBrokenLayout logger true preload transaction layout cancellationToken
 
+                        // Apply user-defined DDL prelude before migration so dependent schema operations can succeed.
+                        if executeDDL then
+                            try
+                                do! applyUserDefinedDDL transaction cancellationToken
+                            with e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration(
+                                        "Failed to apply user-defined DDL (pre-migration): " + fullUserMessage e
+                                    ),
+                                    e
+                                )
+
+                        // Actually migrate.
+                        let (newAssertions, wantedLayoutMeta) =
+                            buildFullLayoutMeta layout (filterUserLayout layout)
+
+                        let! protectedFunctions =
+                            try
+                                getProtectedUserFunctions transaction cancellationToken
+                            with e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration("Failed to load user-defined function registry: " + fullUserMessage e),
+                                    e
+                                )
+
+                        let migration =
+                            planDatabaseMigration oldState.Context.UserMeta wantedLayoutMeta
+                            |> protectUserFunctions protectedFunctions
+
+                        if executeDDL then
                             try
                                 do! migrateDatabase transaction.Connection.Query migration cancellationToken
                             with :? QueryExecutionException as e ->
@@ -880,11 +1393,28 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                     e
                                 )
 
-                            let oldAssertions =
-                                buildAssertions oldState.Context.Layout (filterUserLayout oldState.Context.Layout)
+                            // Re-apply user-defined registry after migration to keep DDL in sync.
+                            try
+                                do! applyUserDefinedDDL transaction cancellationToken
+                            with e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration(
+                                        "Failed to apply user-defined DDL (post-migration): " + fullUserMessage e
+                                    ),
+                                    e
+                                )
 
-                            let addedAssertions = differenceLayoutAssertions newAssertions oldAssertions
+                        // Store actual user metadata after migration and user-defined DDL execution.
+                        let! wantedUserMeta = buildUserDatabaseMeta transaction preload cancellationToken
 
+                        let oldAssertions =
+                            buildAssertions oldState.Context.Layout (filterUserLayout oldState.Context.Layout)
+
+                        let addedAssertions = differenceLayoutAssertions newAssertions oldAssertions
+
+                        // Assertions query the migrated tables, so they can only be checked after DDL.
+                        if executeDDL then
                             try
                                 do!
                                     checkAssertions
@@ -895,219 +1425,254 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                             with :? LayoutIntegrityException as e ->
                                 raise <| ContextException(GEMigration(fullUserMessage e), e)
 
-                            let! sourceModules = buildSchemaModules transaction.System None cancellationToken
+                        let! sourceModules = buildSchemaModules transaction.System None cancellationToken
 
-                            if not <| preloadModulesAreUnchanged sourceModules preload then
-                                raise <| ContextException(GEMigration("Cannot modify preloaded modules"))
+                        if not <| preloadModulesAreUnchanged sourceModules preload then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded modules"))
 
-                            let modules =
-                                try
-                                    resolveModules layout sourceModules false
-                                with :? ResolveModulesException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve modules: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            let jsEngines = makeJSEngines (moduleFiles modules)
-
-                            let jsEngine =
-                                try
-                                    jsEngines.GetValue runtime.Value
-                                with :? JavaScriptRuntimeException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve modules: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            let! sourceActions = buildSchemaActions transaction.System None cancellationToken
-
-                            if not <| preloadActionsAreUnchanged sourceActions preload then
-                                raise <| ContextException(GEMigration("Cannot modify preloaded actions"))
-
-                            let actions =
-                                try
-                                    resolveActions layout forceAllowBroken sourceActions
-                                with :? ResolveActionsException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve actions: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            let preparedActions =
-                                try
-                                    prepareActions jsEngine forceAllowBroken actions cancellationToken
-                                with :? ActionRunException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve actions: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            if forceAllowBroken then
-                                do! checkBrokenActions logger true preload transaction preparedActions cancellationToken
-
-                            let! sourceTriggers = buildSchemaTriggers transaction.System None cancellationToken
-
-                            if not <| preloadTriggersAreUnchanged sourceTriggers preload then
-                                raise <| ContextException(GEMigration("Cannot modify preloaded triggers"))
-
-                            let triggers =
-                                try
-                                    resolveTriggers layout forceAllowBroken sourceTriggers
-                                with :? ResolveTriggersException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve triggers: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            let preparedTriggers =
-                                try
-                                    prepareTriggers jsEngine forceAllowBroken triggers cancellationToken
-                                with :? TriggerRunException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve triggers: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            let mergedTriggers = mergeTriggers layout triggers
-
-                            if forceAllowBroken then
-                                do!
-                                    checkBrokenTriggers
-                                        logger
-                                        true
-                                        preload
-                                        transaction
-                                        preparedTriggers
-                                        cancellationToken
-
-                            let! sourceUserViews = buildSchemaUserViews transaction.System None cancellationToken
-
-                            if filterSystemViews sourceUserViews <> oldState.Context.SystemViews then
-                                raise <| ContextException(GEMigration("Cannot modify preloaded user views"))
-
-                            logger.LogInformation("Updating generated user views")
-
-                            let generatedUserViews =
-                                try
-                                    generateUserViews
-                                        jsEngine
-                                        layout
-                                        mergedTriggers
-                                        forceAllowBroken
-                                        sourceUserViews
-                                        cancellationToken
-                                with :? UserViewGenerateException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to generate user views: " + fullUserMessage e),
-                                        e
-                                    )
-
-                            let! userViewsUpdate =
-                                updateUserViews
-                                    transaction.System
-                                    (generatedUserViewsSource sourceUserViews generatedUserViews)
-                                    cancellationToken
-
-                            do! deleteDeferredFromUpdate layout transaction userViewsUpdate cancellationToken
-
-                            let! sourceAttrs = buildSchemaAttributes transaction.System None cancellationToken
-
-                            if not <| preloadAttributesAreUnchanged sourceAttrs preload then
+                        let modules =
+                            try
+                                resolveModules layout sourceModules false
+                            with :? ResolveModulesException as e ->
                                 raise
-                                <| ContextException(GEMigration("Cannot modify preloaded default attributes"))
+                                <| ContextException(GEMigration("Failed to resolve modules: " + fullUserMessage e), e)
 
-                            let parsedAttrs =
-                                try
-                                    parseAttributes forceAllowBroken sourceAttrs
-                                with :? ParseAttributesException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve default attributes: " + fullUserMessage e),
-                                        e
-                                    )
+                        let jsEngines = makeJSEngines (moduleFiles modules)
 
-                            let defaultAttrs =
-                                try
-                                    resolveAttributes
-                                        layout
-                                        (generatedUserViews.Find >> Option.isSome)
-                                        forceAllowBroken
-                                        parsedAttrs
-                                with :? ResolveAttributesException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve default attributes: " + fullUserMessage e),
-                                        e
-                                    )
+                        let jsEngine =
+                            try
+                                jsEngines.GetValue runtime.Value
+                            with :? JavaScriptRuntimeException as e ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve modules: " + fullUserMessage e), e)
 
-                            let mergedAttrs = mergeDefaultAttributes layout defaultAttrs
+                        let! sourceActions = buildSchemaActions transaction.System None cancellationToken
 
-                            if forceAllowBroken then
-                                do! checkBrokenAttributes logger true preload transaction defaultAttrs cancellationToken
+                        if not <| preloadActionsAreUnchanged sourceActions preload then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded actions"))
 
-                            let userViews =
-                                try
-                                    resolveUserViews layout mergedAttrs forceAllowBroken generatedUserViews
-                                with :? UserViewResolveException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve user views: " + fullUserMessage e),
-                                        e
-                                    )
+                        let actions =
+                            try
+                                resolveActions layout allowBroken sourceActions
+                            with :? ResolveActionsException as e ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve actions: " + fullUserMessage e), e)
 
-                            let! sourcePermissions = buildSchemaPermissions transaction.System None cancellationToken
+                        let preparedActions =
+                            try
+                                prepareActions jsEngine allowBroken actions cancellationToken
+                            with :? ActionRunException as e ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve actions: " + fullUserMessage e), e)
 
-                            if not <| preloadPermissionsAreUnchanged sourcePermissions preload then
-                                raise <| ContextException(GEMigration("Cannot modify preloaded permissions"))
+                        if markBroken then
+                            do! checkBrokenActions logger true preload transaction preparedActions cancellationToken
 
-                            let permissions =
-                                try
-                                    resolvePermissions
-                                        layout
-                                        (userViews.Find >> Option.bind Result.getOption >> Option.isSome)
-                                        forceAllowBroken
-                                        sourcePermissions
-                                with :? ResolvePermissionsException as e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration("Failed to resolve permissions: " + fullUserMessage e),
-                                        e
-                                    )
+                        let! sourceTriggers = buildSchemaTriggers transaction.System None cancellationToken
 
-                            if forceAllowBroken then
-                                do! checkBrokenPermissions logger true preload transaction permissions cancellationToken
+                        if not <| preloadTriggersAreUnchanged sourceTriggers preload then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded triggers"))
 
-                            let! checkedPrefetchedUserViews =
-                                task {
-                                    if forceAllowBroken then
-                                        return emptyPrefetchedUserViews
-                                    else
-                                        try
-                                            return!
-                                                dryRunUserViews
-                                                    transaction.Connection.Query
-                                                    layout
-                                                    mergedTriggers
-                                                    false
-                                                    (Some false)
-                                                    userViews
-                                                    cancellationToken
-                                        with :? UserViewDryRunException as e ->
-                                            return
-                                                raise
-                                                <| ContextException(
-                                                    GEMigration("Failed to resolve user views: " + fullUserMessage e),
-                                                    e
-                                                )
-                                }
+                        let triggers =
+                            try
+                                resolveTriggers layout allowBroken sourceTriggers
+                            with :? ResolveTriggersException as e ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve triggers: " + fullUserMessage e), e)
+
+                        let preparedTriggers =
+                            try
+                                prepareTriggers jsEngine allowBroken triggers cancellationToken
+                            with :? TriggerRunException as e ->
+                                raise
+                                <| ContextException(GEMigration("Failed to resolve triggers: " + fullUserMessage e), e)
+
+                        let mergedTriggers = mergeTriggers layout triggers
+
+                        if markBroken then
+                            do! checkBrokenTriggers logger true preload transaction preparedTriggers cancellationToken
+
+                        let! sourceUserViewsRaw = buildSchemaUserViews transaction.System None cancellationToken
+                        let sourceUserViews = upgradeSystemAdminViews sourceUserViewsRaw
+
+                        let currentSystemViews = filterSystemViews sourceUserViews
+
+                        let expectedSystemViews =
+                            oldState.Context.SystemViews |> upgradeSystemAdminViews |> filterSystemViews
+
+                        if currentSystemViews <> expectedSystemViews then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded user views"))
+
+                        logger.LogInformation("Updating generated user views")
+
+                        let generatedUserViews =
+                            try
+                                generateUserViews
+                                    jsEngine
+                                    layout
+                                    mergedTriggers
+                                    allowBroken
+                                    sourceUserViews
+                                    cancellationToken
+                            with :? UserViewGenerateException as e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration("Failed to generate user views: " + fullUserMessage e),
+                                    e
+                                )
+
+                        let! userViewsUpdate =
+                            updateUserViews
+                                transaction.System
+                                (generatedUserViewsSource sourceUserViews generatedUserViews)
+                                cancellationToken
+
+                        do! deleteDeferredFromUpdate layout transaction userViewsUpdate cancellationToken
+
+                        let! sourceAttrs = buildSchemaAttributes transaction.System None cancellationToken
+
+                        if not <| preloadAttributesAreUnchanged sourceAttrs preload then
+                            raise
+                            <| ContextException(GEMigration("Cannot modify preloaded default attributes"))
+
+                        let parsedAttrs =
+                            try
+                                parseAttributes allowBroken sourceAttrs
+                            with :? ParseAttributesException as e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration("Failed to resolve default attributes: " + fullUserMessage e),
+                                    e
+                                )
+
+                        let defaultAttrs =
+                            try
+                                resolveAttributes
+                                    layout
+                                    (generatedUserViews.Find >> Option.isSome)
+                                    allowBroken
+                                    parsedAttrs
+                            with :? ResolveAttributesException as e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration("Failed to resolve default attributes: " + fullUserMessage e),
+                                    e
+                                )
+
+                        let mergedAttrs = mergeDefaultAttributes layout defaultAttrs
+
+                        if markBroken then
+                            do! checkBrokenAttributes logger true preload transaction defaultAttrs cancellationToken
+
+                        let! pgFunctions = loadPgFunctions transaction cancellationToken
+
+                        let userViews =
+                            try
+                                resolveUserViews layout mergedAttrs allowBroken generatedUserViews pgFunctions
+                            with :? UserViewResolveException as e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration("Failed to resolve user views: " + fullUserMessage e),
+                                    e
+                                )
+
+                        let! sourcePermissions = buildSchemaPermissions transaction.System None cancellationToken
+
+                        if not <| preloadPermissionsAreUnchanged sourcePermissions preload then
+                            raise <| ContextException(GEMigration("Cannot modify preloaded permissions"))
+
+                        let permissions =
+                            try
+                                resolvePermissions
+                                    layout
+                                    (userViews.Find >> Option.bind Result.getOption >> Option.isSome)
+                                    allowBroken
+                                    sourcePermissions
+                            with :? ResolvePermissionsException as e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration("Failed to resolve permissions: " + fullUserMessage e),
+                                    e
+                                )
+
+                        if markBroken then
+                            do! checkBrokenPermissions logger true preload transaction permissions cancellationToken
+
+                        let! checkedPrefetchedUserViews =
+                            task {
+                                if not runViews then
+                                    return emptyPrefetchedUserViews
+                                else
+                                    try
+                                        return!
+                                            dryRunUserViews
+                                                transaction.Connection.Query
+                                                layout
+                                                mergedTriggers
+                                                false
+                                                (Some false)
+                                                userViews
+                                                cancellationToken
+                                    with :? UserViewDryRunException as e ->
+                                        return
+                                            raise
+                                            <| ContextException(
+                                                GEMigration("Failed to resolve user views: " + fullUserMessage e),
+                                                e
+                                            )
+                            }
+
+                        let brokenObjects =
+                            match mode with
+                            | MMCommit -> []
+                            | MMDryRun _ ->
+                                collectBrokenObjects
+                                    layout
+                                    preparedActions
+                                    preparedTriggers
+                                    defaultAttrs
+                                    userViews
+                                    permissions
+
+                        return
+                            ({ Layout = layout
+                               Migration = migration
+                               WantedUserMeta = wantedUserMeta
+                               JSEngines = jsEngines
+                               Actions = actions
+                               Triggers = triggers
+                               MergedTriggers = mergedTriggers
+                               SourceUserViews = sourceUserViews
+                               MergedAttrs = mergedAttrs
+                               UserViews = userViews
+                               Permissions = permissions
+                               CheckedPrefetchedUserViews = checkedPrefetchedUserViews
+                               BrokenObjects = brokenObjects }
+                            : ValidatedMigration)
+                    }
+
+                let migrate () =
+                    task {
+                        let! localSuccess = cachedStateLock.WaitAsync(0)
+
+                        if not localSuccess then
+                            raise <| ContextException(GEMigrationConflict)
+
+                        try
+                            do! acquireMigrationLock ()
+                            let! validated = validateMigration MMCommit
+                            let layout = validated.Layout
+                            let migration = validated.Migration
+                            let wantedUserMeta = validated.WantedUserMeta
+                            let jsEngines = validated.JSEngines
+                            let actions = validated.Actions
+                            let triggers = validated.Triggers
+                            let mergedTriggers = validated.MergedTriggers
+                            let sourceUserViews = validated.SourceUserViews
+                            let mergedAttrs = validated.MergedAttrs
+                            let userViews = validated.UserViews
+                            let permissions = validated.Permissions
+                            let checkedPrefetchedUserViews = validated.CheckedPrefetchedUserViews
 
                             do! runCommitCallbacks layout
 
@@ -1120,9 +1685,12 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                     .AsQueryable()
                                     .Where(fun x -> x.Name = versionField)
                                     .ExecuteUpdateAsync(
-                                        (fun x -> x.SetProperty((fun x -> x.Value), (fun x -> string newVersion))),
+                                        (fun setters ->
+                                            ignore <| setters.SetProperty((fun x -> x.Value), string newVersion)),
                                         cancellationToken
                                     )
+
+                            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                             try
                                 let! _ = transaction.Commit(cancellationToken)
@@ -1190,7 +1758,8 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                   UserViews = prefetchedUserViews
                                   Domains = domains
                                   SystemViews = filterSystemViews sourceUserViews
-                                  UserMeta = wantedUserMeta }
+                                  UserMeta = wantedUserMeta
+                                  PgFunctions = pgFunctions }
 
                             clearCaches ()
 
@@ -1202,6 +1771,8 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                 Some
                                     { Version = newVersion
                                       Context = newState }
+
+                            realtime.Migrate(newVersion)
                         finally
                             ignore <| cachedStateLock.Release()
                     }
@@ -1218,6 +1789,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                                 isPrivileged
                                 oldState.Context.DefaultAttrs
                                 findExistingView
+                                oldState.Context.PgFunctions
                                 homeSchema
                                 query
 
@@ -1273,7 +1845,65 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                     }
 
 
+                let changes =
+                    OzmaDB.Operations.Changes.ChangeSet(fun root -> realtime.Watched(oldState.Version, root))
+
                 let mutable needMigration = false
+
+                // Rollback of the request transaction undoes everything done here, including the advisory lock.
+                let validateMigrationDryRun (mode: DryRunMode) : Task<MigrationValidation> =
+                    task {
+                        let failed (e: exn) =
+                            { Ok = false
+                              Errors = [ migrationErrorItem e ]
+                              Ddl = []
+                              BrokenObjects = [] }
+
+                        if not needMigration then
+                            return
+                                { Ok = true
+                                  Errors = []
+                                  Ddl = []
+                                  BrokenObjects = [] }
+                        else
+                            let! localSuccess = cachedStateLock.WaitAsync(0)
+
+                            if not localSuccess then
+                                return failed (ContextException(GEMigrationConflict))
+                            else
+                                try
+                                    try
+                                        do! acquireMigrationLock ()
+                                        let! validated = validateMigration (MMDryRun mode)
+                                        let! userDDL = userDefinedDDLStatements transaction cancellationToken
+
+                                        let ddl =
+                                            userDDL
+                                            @ (validated.Migration |> Seq.map (fun op -> op.ToSQLString()) |> Seq.toList)
+
+                                        let errors =
+                                            if forceAllowBroken then
+                                                []
+                                            else
+                                                validated.BrokenObjects
+                                                |> List.map (fun (name, e) ->
+                                                    { Message = sprintf "%s is broken: %s" name (fullUserMessage e)
+                                                      Kind = VEKResolve
+                                                      Line = None
+                                                      Column = None
+                                                      Path = None })
+
+                                        return
+                                            { Ok = List.isEmpty errors
+                                              Errors = errors
+                                              Ddl = ddl
+                                              BrokenObjects = List.map fst validated.BrokenObjects }
+                                    with
+                                    | :? ContextException as e -> return failed e
+                                    | e when isLockTimeout e -> return failed e
+                                finally
+                                    ignore <| cachedStateLock.Release()
+                    }
 
                 let commit () =
                     task {
@@ -1286,6 +1916,10 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                             else
                                 do! runCommitCallbacks oldState.Context.Layout
                                 let! _ = transaction.Commit(cancellationToken)
+
+                                if changes.Count > 0 then
+                                    realtime.Publish(oldState.Version, changes)
+
                                 return Ok()
                         with
                         | :? ContextException as e ->
@@ -1340,6 +1974,10 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                          ignore <| jsEngine.Force()
                          oldState.Context.TriggerScripts.GetValue runtime.Value)
 
+                // Pin revisions before the first statement takes the serializable snapshot.
+                // A later commit must remain visible to the next subscription refresh.
+                let realtimeCheckpoint = realtime.Checkpoint
+
                 let! systemInfo =
                     transaction.Connection.Query.ExecuteRowValuesQuery
                         "SELECT transaction_timestamp(), txid_current()"
@@ -1353,6 +1991,12 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
                 return
                     { new IContext with
+                        member this.Realtime = realtime
+                        member this.RealtimeCheckpoint = realtimeCheckpoint
+                        member this.SchemaVersion = oldState.Version
+
+                        member this.Changes = changes
+
                         member this.Transaction = transaction
                         member this.TransactionId = transactionId
                         member this.TransactionTime = transactionTime
@@ -1368,15 +2012,21 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                             with get () = commitCancellationToken
                             and set value = commitCancellationToken <- value
 
+                        member this.HasExternalEffects
+                            with get () = hasExternalEffects
+                            and set value = hasExternalEffects <- value
+
                         member this.Layout = oldState.Context.Layout
                         member this.UserViews = oldState.Context.UserViews
                         member this.Permissions = oldState.Context.Permissions
                         member this.DefaultAttrs = oldState.Context.DefaultAttrs
                         member this.Triggers = oldState.Context.Triggers
                         member this.Domains = oldState.Context.Domains
+                        member this.PgFunctions = oldState.Context.PgFunctions
 
                         member this.Commit() = commit ()
                         member this.ScheduleMigration() = needMigration <- true
+                        member this.ValidateMigration mode = validateMigrationDryRun mode
 
                         member this.ScheduleBeforeCommit name cb =
                             if not <| OrderedMap.containsKey name scheduledBeforeCommit then
@@ -1386,6 +2036,10 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
                         member this.CheckIntegrity() = checkIntegrity ()
                         member this.GetAnonymousView isPrivileged query = getAnonymousView isPrivileged query
+
+                        member this.GetRoleView compiled roleRef role =
+                            getRoleView oldState.Context.Layout compiled roleRef role
+
                         member this.GetAnonymousCommand isPrivileged query = getAnonymousCommand isPrivileged query
 
                         member this.ResolveAnonymousView isPrivileged homeSchema query =

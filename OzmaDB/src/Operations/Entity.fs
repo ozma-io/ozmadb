@@ -18,6 +18,7 @@ open OzmaDB.OzmaQL.Query
 open OzmaDB.Layout.Types
 open OzmaDB.Layout.Info
 open OzmaDB.Permissions.Types
+open OzmaDB.Permissions.Resolve
 open OzmaDB.Permissions.Apply
 open OzmaDB.Permissions.View
 open OzmaDB.Permissions.Entity
@@ -26,6 +27,7 @@ open OzmaDB.SQL.Query
 
 module SQL = OzmaDB.SQL.Utils
 module SQL = OzmaDB.SQL.AST
+module SQL = OzmaDB.SQL.Rename
 
 type RowId = int
 
@@ -168,13 +170,6 @@ let private runOptionalValuesQuery
     =
     runQuery connection.ExecuteRowValuesQuery query maybeLayout comments placeholders cancellationToken
 
-let private runIntsQuery (connection: QueryConnection) maybeLayout query comments placeholders cancellationToken =
-    let execute query args cancellationToken =
-        connection.ExecuteColumnValuesQuery query args cancellationToken
-        <| fun name typ rows -> task { return! rows.Select(SQL.parseIntValue).ToArrayAsync(cancellationToken) }
-
-    runQuery execute maybeLayout query comments placeholders cancellationToken
-
 let private databaseArg = PLocal(OzmaQLName "database")
 
 let private databaseSizeQuery: Lazy<Query<SQL.SelectExpr>> =
@@ -271,16 +266,19 @@ let private runQueryAndGetId
     (argumentsWithoutRole: QueryArguments)
     (key: RowKey)
     (knownSubEntity: ResolvedEntityRef option)
+    (capture: Changes.Capture)
     (cancellationToken: CancellationToken)
     : Task<RowId * ResolvedEntityRef> =
     task {
         let! rowInfo =
             task {
                 match (key, knownSubEntity) with
-                | (RKPrimary id, Some subEntity) ->
+                | (RKPrimary id, Some subEntity) when Array.isEmpty capture.Columns ->
                     match! runNonQuery connection (Some layout) query comments argumentValues cancellationToken with
                     | 0 -> return None
-                    | 1 -> return Some(id, subEntity)
+                    | 1 ->
+                        capture.Record id [||]
+                        return Some(id, subEntity)
                     | _ -> return failwith "Impossible"
                 | _ ->
                     match!
@@ -305,6 +303,7 @@ let private runQueryAndGetId
                             | Some subEntity -> subEntity
                             | None -> findValue sqlFunSubEntity |> SQL.parseStringValue |> parseTypeName entity.Root
 
+                        capture.Record id (Array.map (fun (_, _, value) -> value) values)
                         return Some(id, subEntity)
             }
 
@@ -525,7 +524,7 @@ let private runCheckExpr
     (cancellationToken: CancellationToken)
     : Task =
     task {
-        let aggExpr = FEAggFunc(OzmaQLName "bool_and", AEAll [| checkExpr |])
+        let aggExpr = FEAggFunc(OzmaQLName "bool_and", AEAll([| checkExpr |], [||]), None)
 
         let idsPlaceholder = PLocal <| OzmaQLName "ids"
         let idsArgumentInfo = requiredArgument <| FTArray(SFTReference(entityRef, None))
@@ -552,6 +551,12 @@ let private runCheckExpr
 
         let select = selectExpr (SSelect singleSelect)
         let (exprInfo, compiledSelect) = compileSelectExpr layout arguments select
+
+        // The check expression was compiled with ForceSQLTable = "__restricted", but the FROM clause
+        // uses the standard entity alias (e.g. "schema__entity"). Rename to match.
+        let entityTableName = renameResolvedEntityRef entityRef
+        let renamesMap = Map.singleton restrictedTableRef.Name entityTableName
+        let compiledSelect = SQL.naiveRenameTablesSelectExpr renamesMap compiledSelect
 
         let localArgumentValues = Map.singleton idsPlaceholder <| FIntArray ids
         let argumentValues = Map.union (Map.mapKeys PGlobal globalArgs) localArgumentValues
@@ -638,6 +643,7 @@ let resolveKey
 
 let insertEntries
     (connection: QueryConnection)
+    (changes: Changes.ChangeSet)
     (globalArgs: LocalArgumentsMap)
     (layout: Layout)
     (applyRole: ResolvedRole option)
@@ -727,10 +733,14 @@ let insertEntries
             { SQL.operationTable (compileResolvedEntityRef entity.Root) with
                 Extra = realEntityAnnotation entityRef }
 
+        let capture =
+            Changes.captureEntry connection changes entity opTable None Changes.Inserted
+
         let expr =
             { SQL.insertExpr opTable (SQL.ISValues insertValues) with
                 Columns = insertColumns
-                Returning = [| SQL.SCExpr(None, SQL.VEColumn { Table = None; Name = sqlFunId }) |] }
+                Returning =
+                    Array.append [| SQL.SCExpr(None, SQL.VEColumn { Table = None; Name = sqlFunId }) |] capture.Columns }
 
         match applyRole with
         | None -> ()
@@ -759,9 +769,16 @@ let insertEntries
             { Expression = expr
               Arguments = arguments }
 
-        let! rawIds = runIntsQuery connection (Some layout) query comments argumentValues cancellationToken
-        // FIXME: will overflow in future.
-        let ids = Array.map int rawIds
+        let getId (row: SQL.Value[]) =
+            let id = SQL.parseIntValue row.[0] |> int
+            capture.Record id row
+            id
+
+        let execute sql args ct =
+            connection.ExecuteQuery sql args ct
+            <| fun _ rows -> task { return! rows.Select(getId).ToArrayAsync(ct) }
+
+        let! ids = runQuery execute (Some layout) query comments argumentValues cancellationToken
 
         match applyRole with
         | None -> ()
@@ -781,6 +798,7 @@ let insertEntries
 
 let updateEntry
     (connection: QueryConnection)
+    (changes: Changes.ChangeSet)
     (globalArgs: LocalArgumentsMap)
     (layout: Layout)
     (applyRole: ResolvedRole option)
@@ -898,6 +916,15 @@ let updateEntry
 
                 applyRoleUpdateExpr layout appliedDb query
 
+        let capture =
+            Changes.captureEntry connection changes entity opTable query.Expression.From (Changes.updateKind assigns)
+
+        let query =
+            { query with
+                Expression =
+                    { query.Expression with
+                        Returning = Array.append returning capture.Columns } }
+
         let! (id, subEntity) =
             runQueryAndGetId
                 connection
@@ -912,6 +939,7 @@ let updateEntry
                 arguments
                 key
                 knownSubEntity
+                capture
                 cancellationToken
 
         match applyRole with
@@ -930,6 +958,7 @@ let updateEntry
 
 let deleteEntry
     (connection: QueryConnection)
+    (changes: Changes.ChangeSet option)
     (globalArgs: LocalArgumentsMap)
     (layout: Layout)
     (applyRole: ResolvedRole option)
@@ -982,10 +1011,15 @@ let deleteEntry
 
                 [| SQL.SCExpr(None, entityId) |]
 
+        let capture =
+            match changes with
+            | None -> Changes.untracked
+            | Some changes -> Changes.captureEntry connection changes entity opTable None Changes.Deleted
+
         let expr =
             { SQL.deleteExpr opTable with
                 Where = Some whereExpr
-                Returning = returning }
+                Returning = Array.append returning capture.Columns }
 
         let query =
             { Expression = expr
@@ -1035,6 +1069,7 @@ let deleteEntry
                 keyCheck.Arguments
                 key
                 (Some entityRef)
+                capture
                 cancellationToken
 
         return id

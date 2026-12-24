@@ -51,7 +51,7 @@ let private convertRateLimit (rate: RateLimit) : RateLimitRule =
         Endpoint = "*",
         Limit = rate.Limit,
         Period = string rate.Period,
-        PeriodTimespan = TimeSpan.FromSeconds(rate.Period)
+        PeriodTimespan = TimeSpan.FromSeconds(int64 rate.Period)
     )
 
 type ContextRateLimitProcessor
@@ -118,6 +118,22 @@ type RateLimiter
         options: IOptions<RateLimitOptions>,
         config: IRateLimitConfiguration
     ) =
+    // The upgraded connection has already sent HTTP headers. Use the same
+    // counter and client key without invoking HTTP response middleware.
+    member _.AllowRealtimeRead(clientId, limits, ct) =
+        task {
+            let identity = ClientRequestIdentity(ClientId = "rate_limit:read:" + clientId)
+            let mutable allowed = true
+
+            for limit in limits do
+                if allowed then
+                    let rule = convertRateLimit limit
+                    let! counter = (processor :> IRateLimitProcessor).ProcessRequestAsync(identity, rule, ct)
+                    allowed <- counter.Count <= rule.Limit
+
+            return allowed
+        }
+
     member this.CheckRateLimit (quotaExceeded: string -> HttpHandler) (next: HttpFunc) (ctx: HttpContext) =
         task {
             let mutable result = None

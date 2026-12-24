@@ -369,6 +369,7 @@ type JoinType =
     | Left
     | Right
     | Full
+    | Cross
 
     override this.ToString() = this.ToSQLString()
 
@@ -378,6 +379,7 @@ type JoinType =
         | Left -> "LEFT"
         | Right -> "RIGHT"
         | Full -> "FULL"
+        | Cross -> "CROSS"
 
     interface ISQLString with
         member this.ToSQLString() = this.ToSQLString()
@@ -436,6 +438,7 @@ type BinaryOperator =
     | BOMinus
     | BOMultiply
     | BODivide
+    | BOMod
     | BOJsonArrow
     | BOJsonTextArrow
 
@@ -462,6 +465,7 @@ type BinaryOperator =
         | BOMinus -> "-"
         | BOMultiply -> "*"
         | BODivide -> "/"
+        | BOMod -> "%"
         | BOJsonArrow -> "->"
         | BOJsonTextArrow -> "->>"
 
@@ -471,6 +475,7 @@ type BinaryOperator =
 [<NoEquality; NoComparison>]
 type SpecialFunction =
     | SFCoalesce
+    | SFNullIf
     | SFGreatest
     | SFLeast
 
@@ -479,6 +484,7 @@ type SpecialFunction =
     member this.ToSQLString() =
         match this with
         | SFCoalesce -> "COALESCE"
+        | SFNullIf -> "NULLIF"
         | SFGreatest -> "GREATEST"
         | SFLeast -> "LEAST"
 
@@ -598,21 +604,26 @@ type ValueExpr =
     | VENotDistinct of ValueExpr * ValueExpr
     | VEAny of ValueExpr * BinaryOperator * ValueExpr
     | VEAll of ValueExpr * BinaryOperator * ValueExpr
+    | VEArrayIndex of ValueExpr * ValueExpr
     | VESimilarTo of ValueExpr * ValueExpr
     | VENotSimilarTo of ValueExpr * ValueExpr
     | VEIn of ValueExpr * ValueExpr[]
     | VENotIn of ValueExpr * ValueExpr[]
+    | VEBetween of ValueExpr * ValueExpr * ValueExpr
+    | VENotBetween of ValueExpr * ValueExpr * ValueExpr
     | VEInQuery of ValueExpr * SelectExpr
     | VENotInQuery of ValueExpr * SelectExpr
     | VEIsNull of ValueExpr
     | VEIsNotNull of ValueExpr
     | VESpecialFunc of SpecialFunction * ValueExpr[]
     | VEFunc of FunctionName * ValueExpr[]
-    | VEAggFunc of FunctionName * AggExpr
+    | VEWindowFunc of FunctionName * ValueExpr[] * WindowClause
+    | VEAggFunc of FunctionName * AggExpr * (ValueExpr option)
     | VECast of ValueExpr * DBValueType
     | VECase of (ValueExpr * ValueExpr)[] * (ValueExpr option)
     | VEArray of ValueExpr[]
     | VESubquery of SelectExpr
+    | VEExists of SelectExpr
 
     override this.ToString() = this.ToSQLString()
 
@@ -632,6 +643,7 @@ type ValueExpr =
         | VENotDistinct(a, b) -> sprintf "(%s) IS NOT DISTINCT FROM (%s)" (a.ToSQLString()) (b.ToSQLString())
         | VEAny(e, op, arr) -> sprintf "(%s) %s ANY (%s)" (e.ToSQLString()) (op.ToSQLString()) (arr.ToSQLString())
         | VEAll(e, op, arr) -> sprintf "(%s) %s ALL (%s)" (e.ToSQLString()) (op.ToSQLString()) (arr.ToSQLString())
+        | VEArrayIndex(arr, idx) -> sprintf "(%s)[%s]" (arr.ToSQLString()) (idx.ToSQLString())
         | VESimilarTo(e, pat) -> sprintf "(%s) SIMILAR TO (%s)" (e.ToSQLString()) (pat.ToSQLString())
         | VENotSimilarTo(e, pat) -> sprintf "(%s) NOT SIMILAR TO (%s)" (e.ToSQLString()) (pat.ToSQLString())
         | VEIn(e, vals) ->
@@ -642,13 +654,29 @@ type ValueExpr =
             sprintf "(%s) NOT IN (%s)" (e.ToSQLString()) (vals |> Seq.map toSQLString |> String.concat ", ")
         | VEInQuery(e, query) -> sprintf "(%s) IN (%s)" (e.ToSQLString()) (query.ToSQLString())
         | VENotInQuery(e, query) -> sprintf "(%s) NOT IN (%s)" (e.ToSQLString()) (query.ToSQLString())
+        | VEBetween(e, lo, hi) ->
+            sprintf "(%s) BETWEEN (%s) AND (%s)" (e.ToSQLString()) (lo.ToSQLString()) (hi.ToSQLString())
+        | VENotBetween(e, lo, hi) ->
+            sprintf "(%s) NOT BETWEEN (%s) AND (%s)" (e.ToSQLString()) (lo.ToSQLString()) (hi.ToSQLString())
         | VEIsNull a -> sprintf "(%s) IS NULL" (a.ToSQLString())
         | VEIsNotNull a -> sprintf "(%s) IS NOT NULL" (a.ToSQLString())
         | VESpecialFunc(name, args) ->
             sprintf "%s(%s)" (name.ToSQLString()) (args |> Seq.map toSQLString |> String.concat ", ")
         | VEFunc(name, args) ->
             sprintf "%s(%s)" (name.ToSQLString()) (args |> Seq.map toSQLString |> String.concat ", ")
-        | VEAggFunc(name, args) -> sprintf "%s(%s)" (name.ToSQLString()) (args.ToSQLString())
+        | VEWindowFunc(name, args, window) ->
+            sprintf
+                "%s(%s) OVER (%s)"
+                (name.ToSQLString())
+                (args |> Seq.map toSQLString |> String.concat ", ")
+                (window.ToSQLString())
+        | VEAggFunc(name, args, filter) ->
+            let filterStr =
+                match filter with
+                | Some expr -> sprintf "FILTER (WHERE %s)" (expr.ToSQLString())
+                | None -> ""
+
+            String.concatWithWhitespaces [ sprintf "%s(%s)" (name.ToSQLString()) (args.ToSQLString()); filterStr ]
         | VECast(e, typ) -> sprintf "(%s) :: %s" (e.ToSQLString()) (typ.ToSQLString())
         | VECase(es, els) ->
             let esStr =
@@ -664,24 +692,71 @@ type ValueExpr =
             String.concatWithWhitespaces [ "CASE"; esStr; elsStr; "END" ]
         | VEArray vals -> sprintf "ARRAY[%s]" (vals |> Seq.map toSQLString |> String.concat ", ")
         | VESubquery query -> sprintf "(%s)" (query.ToSQLString())
+        | VEExists query -> sprintf "EXISTS (%s)" (query.ToSQLString())
 
     interface ISQLString with
         member this.ToSQLString() = this.ToSQLString()
 
 and [<NoEquality; NoComparison>] AggExpr =
-    | AEAll of ValueExpr[]
-    | AEDistinct of ValueExpr
+    | AEAll of ValueExpr[] * WindowOrderColumn[]
+    | AEDistinct of ValueExpr * WindowOrderColumn[]
     | AEStar
 
     override this.ToString() = this.ToSQLString()
 
     member this.ToSQLString() =
+        let orderByString (orderBy: WindowOrderColumn[]) =
+            if Array.isEmpty orderBy then
+                ""
+            else
+                sprintf "ORDER BY %s" (orderBy |> Seq.map toSQLString |> String.concat ", ")
+
         match this with
-        | AEAll exprs ->
+        | AEAll(exprs, orderBy) ->
             assert (not <| Array.isEmpty exprs)
-            exprs |> Seq.map toSQLString |> String.concat ", "
-        | AEDistinct expr -> sprintf "DISTINCT %s" (expr.ToSQLString())
+            String.concatWithWhitespaces [ exprs |> Seq.map toSQLString |> String.concat ", "; orderByString orderBy ]
+        | AEDistinct(expr, orderBy) ->
+            String.concatWithWhitespaces [ sprintf "DISTINCT %s" (expr.ToSQLString()); orderByString orderBy ]
         | AEStar -> "*"
+
+    interface ISQLString with
+        member this.ToSQLString() = this.ToSQLString()
+
+and [<NoEquality; NoComparison>] WindowOrderColumn =
+    { Expr: ValueExpr
+      Order: SortOrder option
+      Nulls: NullsOrder option }
+
+    override this.ToString() = this.ToSQLString()
+
+    member this.ToSQLString() =
+        let orderStr = optionToSQLString this.Order
+        let nullsStr = optionToSQLString this.Nulls
+        String.concatWithWhitespaces [ this.Expr.ToSQLString(); orderStr; nullsStr ]
+
+    interface ISQLString with
+        member this.ToSQLString() = this.ToSQLString()
+
+and [<NoEquality; NoComparison>] WindowClause =
+    { PartitionBy: ValueExpr[]
+      OrderBy: WindowOrderColumn[] }
+
+    override this.ToString() = this.ToSQLString()
+
+    member this.ToSQLString() =
+        let partitionByStr =
+            if Array.isEmpty this.PartitionBy then
+                ""
+            else
+                sprintf "PARTITION BY %s" (this.PartitionBy |> Seq.map toSQLString |> String.concat ", ")
+
+        let orderByStr =
+            if Array.isEmpty this.OrderBy then
+                ""
+            else
+                sprintf "ORDER BY %s" (this.OrderBy |> Seq.map toSQLString |> String.concat ", ")
+
+        String.concatWithWhitespaces [ partitionByStr; orderByStr ]
 
     interface ISQLString with
         member this.ToSQLString() = this.ToSQLString()
@@ -736,17 +811,20 @@ and [<NoEquality; NoComparison>] JoinExpr =
     { Type: JoinType
       A: FromExpr
       B: FromExpr
-      Condition: ValueExpr }
+      Condition: ValueExpr option }
 
     override this.ToString() = this.ToSQLString()
 
     member this.ToSQLString() =
-        sprintf
-            "(%s %s JOIN %s ON %s)"
-            (this.A.ToSQLString())
-            (this.Type.ToSQLString())
-            (this.B.ToSQLString())
-            (this.Condition.ToSQLString())
+        match this.Condition with
+        | None -> sprintf "(%s %s JOIN %s)" (this.A.ToSQLString()) (this.Type.ToSQLString()) (this.B.ToSQLString())
+        | Some condition ->
+            sprintf
+                "(%s %s JOIN %s ON %s)"
+                (this.A.ToSQLString())
+                (this.Type.ToSQLString())
+                (this.B.ToSQLString())
+                (condition.ToSQLString())
 
     interface ISQLString with
         member this.ToSQLString() = this.ToSQLString()
@@ -769,6 +847,7 @@ and [<NoEquality; NoComparison>] SelectedColumn =
 
 and [<NoEquality; NoComparison>] SingleSelectExpr =
     { Columns: SelectedColumn[]
+      Distinct: bool
       From: FromExpr option
       Where: ValueExpr option
       GroupBy: ValueExpr[]
@@ -780,6 +859,8 @@ and [<NoEquality; NoComparison>] SingleSelectExpr =
 
     member this.ToSQLString() =
         let resultsStr = this.Columns |> Seq.map toSQLString |> String.concat ", "
+
+        let distinctStr = if this.Distinct then "DISTINCT" else ""
 
         let fromStr =
             match this.From with
@@ -799,6 +880,7 @@ and [<NoEquality; NoComparison>] SingleSelectExpr =
 
         String.concatWithWhitespaces
             [ "SELECT"
+              distinctStr
               resultsStr
               fromStr
               whereStr
@@ -1274,6 +1356,7 @@ let rec genericMapValueExpr (mapper: ValueExprGenericMapper) : ValueExpr -> Valu
         | VEBinaryOp(a, op, b) -> VEBinaryOp(traverse a, op, traverse b)
         | VEAny(a, op, b) -> VEAny(traverse a, op, traverse b)
         | VEAll(a, op, b) -> VEAll(traverse a, op, traverse b)
+        | VEArrayIndex(arr, idx) -> VEArrayIndex(traverse arr, traverse idx)
         | VEDistinct(a, b) -> VEDistinct(traverse a, traverse b)
         | VENotDistinct(a, b) -> VENotDistinct(traverse a, traverse b)
         | VESimilarTo(e, pat) -> VESimilarTo(traverse e, traverse pat)
@@ -1282,11 +1365,15 @@ let rec genericMapValueExpr (mapper: ValueExprGenericMapper) : ValueExpr -> Valu
         | VENotIn(e, vals) -> VENotIn(traverse e, Array.map traverse vals)
         | VEInQuery(e, query) -> VEInQuery(traverse e, mapper.Query query)
         | VENotInQuery(e, query) -> VENotInQuery(traverse e, mapper.Query query)
+        | VEBetween(e, lo, hi) -> VEBetween(traverse e, traverse lo, traverse hi)
+        | VENotBetween(e, lo, hi) -> VENotBetween(traverse e, traverse lo, traverse hi)
         | VEIsNull e -> VEIsNull <| traverse e
         | VEIsNotNull e -> VEIsNotNull <| traverse e
         | VESpecialFunc(name, args) -> VESpecialFunc(name, Array.map traverse args)
         | VEFunc(name, args) -> VEFunc(name, Array.map traverse args)
-        | VEAggFunc(name, args) -> VEAggFunc(name, mapAggExpr traverse args)
+        | VEWindowFunc(name, args, window) ->
+            VEWindowFunc(name, Array.map traverse args, mapWindowClause traverse window)
+        | VEAggFunc(name, args, filter) -> VEAggFunc(name, mapAggExpr traverse args, Option.map traverse filter)
         | VECast(e, typ) -> VECast(traverse e, typ)
         | VECase(es, els) ->
             let es' = Array.map (fun (cond, e) -> (traverse cond, traverse e)) es
@@ -1294,14 +1381,47 @@ let rec genericMapValueExpr (mapper: ValueExprGenericMapper) : ValueExpr -> Valu
             VECase(es', els')
         | VEArray vals -> VEArray <| Array.map traverse vals
         | VESubquery query -> VESubquery(mapper.Query query)
+        | VEExists query -> VEExists(mapper.Query query)
 
     traverse
 
 and mapAggExpr (func: ValueExpr -> ValueExpr) : AggExpr -> AggExpr =
     function
-    | AEAll exprs -> AEAll(Array.map func exprs)
-    | AEDistinct expr -> AEDistinct(func expr)
+    | AEAll(exprs, orderBy) ->
+        let newOrderBy =
+            Array.map
+                (fun (col: WindowOrderColumn) ->
+                    { Expr = func col.Expr
+                      Order = col.Order
+                      Nulls = col.Nulls }
+                    : WindowOrderColumn)
+                orderBy
+
+        AEAll(Array.map func exprs, newOrderBy)
+    | AEDistinct(expr, orderBy) ->
+        let newOrderBy =
+            Array.map
+                (fun (col: WindowOrderColumn) ->
+                    { Expr = func col.Expr
+                      Order = col.Order
+                      Nulls = col.Nulls }
+                    : WindowOrderColumn)
+                orderBy
+
+        AEDistinct(func expr, newOrderBy)
     | AEStar -> AEStar
+
+and mapWindowClause (func: ValueExpr -> ValueExpr) : WindowClause -> WindowClause =
+    fun wnd ->
+        { PartitionBy = Array.map func wnd.PartitionBy
+          OrderBy =
+            Array.map
+                (fun (col: WindowOrderColumn) ->
+                    { Expr = func col.Expr
+                      Order = col.Order
+                      Nulls = col.Nulls }
+                    : WindowOrderColumn)
+                wnd.OrderBy }
 
 type ValueExprMapper =
     { Value: Value -> Value
@@ -1325,20 +1445,24 @@ let mapValueExpr (mapper: ValueExprMapper) : ValueExpr -> ValueExpr =
           Query = mapper.Query }
 
 type ValueExprIter =
-    { Value: Value -> unit
+    { Visit: ValueExpr -> unit
+      Value: Value -> unit
       ColumnReference: ColumnRef -> unit
       Placeholder: int -> unit
       Query: SelectExpr -> unit }
 
 let idValueExprIter =
-    { Value = fun _ -> ()
+    { Visit = ignore
+      Value = fun _ -> ()
       ColumnReference = fun _ -> ()
       Placeholder = fun _ -> ()
       Query = fun _ -> () }
 
 let rec iterValueExpr (mapper: ValueExprIter) : ValueExpr -> unit =
-    let rec traverse =
-        function
+    let rec traverse expr =
+        mapper.Visit expr
+
+        match expr with
         | VEValue value -> mapper.Value value
         | VEColumn c -> mapper.ColumnReference c
         | VEPlaceholder i -> mapper.Placeholder i
@@ -1364,6 +1488,9 @@ let rec iterValueExpr (mapper: ValueExprIter) : ValueExpr -> unit =
         | VEAll(e, op, arr) ->
             traverse e
             traverse arr
+        | VEArrayIndex(arr, idx) ->
+            traverse arr
+            traverse idx
         | VESimilarTo(e, pat) ->
             traverse e
             traverse pat
@@ -1382,11 +1509,24 @@ let rec iterValueExpr (mapper: ValueExprIter) : ValueExpr -> unit =
         | VENotInQuery(e, query) ->
             traverse e
             mapper.Query query
+        | VEBetween(e, lo, hi) ->
+            traverse e
+            traverse lo
+            traverse hi
+        | VENotBetween(e, lo, hi) ->
+            traverse e
+            traverse lo
+            traverse hi
         | VEIsNull e -> traverse e
         | VEIsNotNull e -> traverse e
         | VESpecialFunc(name, args) -> Array.iter traverse args
         | VEFunc(name, args) -> Array.iter traverse args
-        | VEAggFunc(name, args) -> iterAggExpr traverse args
+        | VEWindowFunc(name, args, window) ->
+            Array.iter traverse args
+            iterWindowClause traverse window
+        | VEAggFunc(name, args, filter) ->
+            iterAggExpr traverse args
+            Option.iter traverse filter
         | VECast(e, typ) -> traverse e
         | VECase(es, els) ->
             Array.iter
@@ -1398,14 +1538,24 @@ let rec iterValueExpr (mapper: ValueExprIter) : ValueExpr -> unit =
             Option.iter traverse els
         | VEArray vals -> Array.iter traverse vals
         | VESubquery query -> mapper.Query query
+        | VEExists query -> mapper.Query query
 
     traverse
 
 and iterAggExpr (func: ValueExpr -> unit) : AggExpr -> unit =
     function
-    | AEAll exprs -> Array.iter func exprs
-    | AEDistinct expr -> func expr
+    | AEAll(exprs, orderBy) ->
+        Array.iter func exprs
+        Array.iter (fun (col: WindowOrderColumn) -> func col.Expr) orderBy
+    | AEDistinct(expr, orderBy) ->
+        func expr
+        Array.iter (fun (col: WindowOrderColumn) -> func col.Expr) orderBy
     | AEStar -> ()
+
+and iterWindowClause (func: ValueExpr -> unit) : WindowClause -> unit =
+    fun wnd ->
+        Array.iter func wnd.PartitionBy
+        Array.iter (fun (col: WindowOrderColumn) -> func col.Expr) wnd.OrderBy
 
 let emptyOrderLimitClause =
     { OrderBy = [||]
@@ -1445,6 +1595,7 @@ let parseBoolValue =
 
 let emptySingleSelectExpr: SingleSelectExpr =
     { Columns = [||]
+      Distinct = false
       From = None
       Where = None
       GroupBy = [||]
