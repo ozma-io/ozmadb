@@ -4,6 +4,7 @@ open System
 open Npgsql
 open System.Reflection
 open System.Linq
+open System.Linq.Expressions
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.EntityFrameworkCore
@@ -13,6 +14,7 @@ open Microsoft.FSharp.Quotations
 open OzmaDB.OzmaUtils
 open OzmaDBSchema.System
 open OzmaDB.OzmaQL.AST
+open OzmaDB.Triggers.Types
 open OzmaDB.Layout.Types
 open OzmaDB.Connection
 open OzmaDB.Operations.Entity
@@ -260,6 +262,31 @@ let private makeSchema (schema: Schema) =
 let makeAllEntitiesMap (allSchemas: Schema seq) : Map<ResolvedEntityRef, Entity> =
     allSchemas |> Seq.collect makeSchema |> Map.ofSeq
 
+let makeAllActionsMap (allSchemas: Schema seq) : Map<ResolvedEntityRef, Action> =
+    allSchemas
+    |> Seq.collect (fun schema ->
+        schema.Actions
+        |> Seq.ofObj
+        |> Seq.map (fun action ->
+            ({ Schema = OzmaQLName schema.Name
+               Name = OzmaQLName action.Name },
+             action)))
+    |> Map.ofSeq
+
+let makeAllTriggersMap (allSchemas: Schema seq) : Map<TriggerRef, Trigger> =
+    allSchemas
+    |> Seq.collect (fun schema ->
+        schema.Triggers
+        |> Seq.ofObj
+        |> Seq.map (fun trigger ->
+            ({ Schema = OzmaQLName schema.Name
+               Entity =
+                 { Schema = OzmaQLName trigger.TriggerEntity.Schema.Name
+                   Name = OzmaQLName trigger.TriggerEntity.Name }
+               Name = OzmaQLName trigger.Name },
+             trigger)))
+    |> Map.ofSeq
+
 let genericMarkBroken
     (queryable: IQueryable<'a>)
     (checks: Expr<'a -> bool> seq)
@@ -272,22 +299,17 @@ let genericMarkBroken
             let check =
                 errors |> Seq.fold1 (fun a b -> <@ fun field -> (%a) field || (%b) field @>)
 
-            let entityVar = Var("entity", typeof<'a>)
             let allowBroken = typeof<'a>.GetProperty("AllowBroken")
+            let entityParam = Expression.Parameter(typeof<'a>, "entity")
 
             let getAllowBroken =
-                Expr.NewDelegate(
-                    typeof<Func<'a, bool>>,
-                    [ entityVar ],
-                    Expr.PropertyGet(Expr.Var(entityVar), allowBroken)
-                )
-                |> Expr.Cast<Func<'a, bool>>
+                Expression.Lambda<Func<'a, bool>>(Expression.Property(entityParam, allowBroken), entityParam)
 
             let! _ =
                 queryable
                     .Where(Expr.toExpressionFunc check)
                     .ExecuteUpdateAsync(
-                        (fun row -> row.SetProperty(%getAllowBroken, (fun row -> true))),
+                        (fun setters -> ignore <| setters.SetProperty(getAllowBroken, true)),
                         cancellationToken
                     )
 

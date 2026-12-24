@@ -1,16 +1,16 @@
 {
   stdenv,
-  dotnet-sdk_8,
+  dotnet-sdk_10,
   nodejs_22,
   python3,
-  buildFHSUserEnv,
+  buildFHSEnv,
   writers,
 }: let
-  dotnet = dotnet-sdk_8;
+  dotnet = dotnet-sdk_10;
   nodejs = nodejs_22;
   python = python3;
 in
-  buildFHSUserEnv {
+  buildFHSEnv {
     name = "ozmadb";
     targetPkgs = pkgs:
       with pkgs; [

@@ -120,6 +120,9 @@ type IContext =
     // Expected to be cancelled at the same time or after the primary cancellation token.
     // Its purpose is to allow long migrations without bumping max request time for users.
     abstract member CommitCancellationToken: CancellationToken with get, set
+    // Set when something that a rollback does not undo has happened, for example an HTTP POST from JavaScript.
+    // Such work must not be silently retried from scratch.
+    abstract member HasExternalEffects: bool with get, set
 
     abstract member SetForceAllowBroken: unit -> unit
     abstract member ScheduleMigration: unit -> unit
@@ -133,6 +136,9 @@ type IContext =
     abstract member SetAPI: IOzmaDBAPI -> unit
     abstract member FindAction: ActionRef -> Result<ActionScript, exn> option
     abstract member FindTrigger: TriggerRef -> PreparedTrigger option
+    // Apply a role's permissions to a compiled user view, reusing a previously computed result
+    // when the same view has already been restricted for the same role.
+    abstract member GetRoleView: CompiledViewExpr -> ResolvedRoleRef -> ResolvedRole -> CompiledViewExpr
 
 [<NoEquality; NoComparison>]
 type RoleInfo =
@@ -164,7 +170,8 @@ type RequestUser =
 type RequestUserInfo =
     { Saved: RequestUser
       Effective: RequestUser
-      Language: string }
+      Language: string
+      Theme: string }
 
 [<SerializeAsObject("type")>]
 type EventSource =
@@ -353,7 +360,11 @@ type ExecutedViewExpr =
 [<NoEquality; NoComparison>]
 type UserViewEntriesResponse =
     { Info: UserViewInfo
-      Result: ExecutedViewExpr }
+      Result: ExecutedViewExpr
+      // Set when the view uses `request_lines_number()` but the client asked to defer counting;
+      // attributes are returned with a `NULL` count and the client is expected to fetch it separately.
+      [<DataMember(EmitDefaultValue = false)>]
+      DeferredRequestLinesNumber: bool }
 
     member this.ShouldLog = false
     member this.Details = Map.empty
@@ -384,13 +395,16 @@ type UserViewFlags =
       [<DataMember(EmitDefaultValue = false)>]
       NoTracking: bool
       [<DataMember(EmitDefaultValue = false)>]
-      NoPuns: bool }
+      NoPuns: bool
+      [<DataMember(EmitDefaultValue = false)>]
+      DeferRequestLinesNumber: bool }
 
 let emptyUserViewFlags =
     { ForceRecompile = false
       NoAttributes = false
       NoTracking = false
-      NoPuns = false }
+      NoPuns = false
+      DeferRequestLinesNumber = false }
     : UserViewFlags
 
 type UserViewInfoRequest =
@@ -797,12 +811,46 @@ type RunActionRequest =
       [<DataMember(EmitDefaultValue = false)>]
       Args: JObject option }
 
+module ActionFinishStatus =
+    [<Literal>]
+    let Success = "success"
+
+    [<Literal>]
+    let Warning = "warning"
+
+    [<Literal>]
+    let Error = "error"
+
+[<NoEquality; NoComparison>]
+type ActionFinishInfo =
+    { Status: string // "success" | "warning" | "error"
+      UserData: JToken option
+      Message: string option }
+
+    member this.IsSuccess = this.Status = ActionFinishStatus.Success
+
 [<NoEquality; NoComparison>]
 type ActionResponse =
-    { Result: JObject option }
+    { Result: JObject option
+      FinishInfo: ActionFinishInfo option }
 
-    member this.ShouldLog = false
-    member this.Details = Map.empty
+    // Successful runs are far too noisy to keep, but an action that finished
+    // with a warning or an error is exactly what one needs in the event log
+    // when a user reports a toast nobody can account for afterwards.
+    member this.ShouldLog =
+        match this.FinishInfo with
+        | Some info -> not info.IsSuccess
+        | None -> false
+
+    member this.Details =
+        match this.FinishInfo with
+        | Some info when not info.IsSuccess ->
+            let details = Map.singleton "status" (JToken.op_Implicit info.Status: JToken)
+
+            match info.Message with
+            | Some message -> Map.add "message" (JToken.op_Implicit message: JToken) details
+            | None -> details
+        | _ -> Map.empty
 
     interface ILoggableResponse with
         member this.ShouldLog = this.ShouldLog

@@ -46,6 +46,9 @@ let private allowedPragmas: Set<PragmaName> =
           OzmaQLName "enable_sort"
           OzmaQLName "enable_tidscan" ]
 
+let private allowedTableFunctions: Map<FunctionName, SQL.FunctionName> =
+    Map.ofList [ (OzmaQLName "generate_series", SQL.SQLName "generate_series") ]
+
 let fieldValueType: FieldValue -> ResolvedFieldType option =
     function
     | FInt _ -> Some <| FTScalar SFTInt
@@ -131,6 +134,7 @@ let compileBinaryOp =
     | BOMinus -> SQL.BOMinus
     | BOMultiply -> SQL.BOMultiply
     | BODivide -> SQL.BODivide
+    | BOMod -> SQL.BOMod
     | BOJsonArrow -> SQL.BOJsonArrow
     | BOJsonTextArrow -> SQL.BOJsonTextArrow
 
@@ -939,6 +943,7 @@ and private tryFindMainEntityTableExpr
     | TESelect sel ->
         tryFindMainEntityExpr ctes currentCte sel
         |> Option.map (mapRecursiveValue (fun res -> res.Entity))
+    | TETableFunc(name, args) -> None
     | TEDomain(f, info) -> None
     | TEFieldDomain(e, f, info) -> None
     | TETypeDomain(typ, info) -> None
@@ -1548,10 +1553,14 @@ let private subExprSelectFlags =
 
 type ExprResolutionFlags =
     { Privileged: bool
+      // Allow calling any database function. Must only be set for expressions written by an administrator:
+      // functions like `schema_to_xml` read tables without checking permissions.
+      AnyFunction: bool
       AllowInternalNames: bool }
 
 let emptyExprResolutionFlags =
     { Privileged = false
+      AnyFunction = false
       AllowInternalNames = false }
 
 type private FromExprInfo =
@@ -1629,7 +1638,8 @@ type ResolveCallbacks =
     { Layout: ILayoutBits
       HomeSchema: SchemaName option
       GetDefaultAttribute: GetDefaultAttribute
-      HasUserView: HasUserView }
+      HasUserView: HasUserView
+      PgFunctions: SQL.PgFunctions }
 
 let emptyGetDefaultAttribute (fieldRef: ResolvedFieldRef) (name: AttributeName) : DefaultAttribute option = None
 let emptyHasUserView (ref: ResolvedUserViewRef) = false
@@ -1638,7 +1648,8 @@ let resolveCallbacks (layout: ILayoutBits) : ResolveCallbacks =
     { Layout = layout
       HomeSchema = None
       GetDefaultAttribute = emptyGetDefaultAttribute
-      HasUserView = emptyHasUserView }
+      HasUserView = emptyHasUserView
+      PgFunctions = SQL.emptyPgFunctions }
 
 let private boundValueToDomain: BoundValue -> BoundValue =
     function
@@ -1656,7 +1667,9 @@ type private UnresolvedBoundColumn =
     | UBCHeader of BoundColumnHeader
 
 type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgument, resolveFlags: ExprResolutionFlags) =
-    let { Layout = layout } = callbacks
+    let { Layout = layout
+          PgFunctions = pgFunctions } =
+        callbacks
 
     let mutable isPrivileged = false
 
@@ -2188,11 +2201,93 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         relaxEntityRef fullRef
 
+    let requestLinesNumberFunction = OzmaQLName "request_lines_number"
+    let currentThemeFunction = OzmaQLName "current_theme"
+    let nowFunction = OzmaQLName "now"
+
     let resolveFieldValue: FieldValue -> FieldValue =
         function
         | FUserViewRef ref -> FUserViewRef(resolveUserViewRef ref)
         | FUserViewRefArray vals -> FUserViewRefArray(Array.map resolveUserViewRef vals)
         | v -> v
+
+    // Compiled to SQL syntax or to a function with another name, so they are missing from `sqlKnownFunctions`.
+    let syntaxFunctions =
+        Set.ofList
+            [ OzmaQLName "coalesce"
+              OzmaQLName "nullif"
+              OzmaQLName "least"
+              OzmaQLName "greatest"
+              OzmaQLName "trim" ]
+
+    let checkFunctionAllowed (name: FunctionName) =
+        let sqlName = SQL.SQLName <| string name
+
+        let isUnprivileged =
+            name = requestLinesNumberFunction
+            || name = currentThemeFunction
+            || name = nowFunction
+            || Set.contains name syntaxFunctions
+            || Map.containsKey name allowedTableFunctions
+            || Map.containsKey name allowedAggregateFunctions
+            || Map.containsKey sqlName SQL.sqlKnownFunctions
+            || Set.contains sqlName pgFunctions.Unprivileged
+
+        if not isUnprivileged then
+            if not resolveFlags.AnyFunction then
+                raisef QueryResolveException "Function %O is not allowed in non-privileged queries" name
+
+            isPrivileged <- true
+
+    let rec tryInferResolvedFieldExprType (expr: ResolvedFieldExpr) : ResolvedFieldType option =
+        match expr with
+        | FEValue value -> fieldValueType value
+        | FERef r ->
+            ObjectMap.tryFindType<FieldRefMeta> r.Extra
+            |> Option.bind (fun info -> info.Type)
+        | FEArrayIndex(arr, idx) ->
+            match (tryInferResolvedFieldExprType arr, tryInferResolvedFieldExprType idx) with
+            | (Some(FTArray typ), Some(FTScalar SFTInt)) -> Some(FTScalar typ)
+            | _ -> None
+        | FECast(_, typ) -> Some <| getResolvedFieldType typ
+        | FEFunc(name, args) ->
+            if name = requestLinesNumberFunction && Array.isEmpty args then
+                Some(FTScalar SFTInt)
+            else if name = currentThemeFunction && Array.isEmpty args then
+                Some(FTScalar SFTString)
+            else if name = nowFunction && Array.isEmpty args then
+                Some(FTScalar SFTDateTime)
+            else
+                let sqlName = SQL.SQLName <| string name
+
+                let sqlArgs =
+                    args
+                    |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
+
+                match Map.tryFind sqlName SQL.sqlKnownFunctions with
+                | Some overloads ->
+                    match SQL.findFunctionOverloads overloads sqlArgs with
+                    | None -> None
+                    | Some(_, ret) -> Some <| decompileFieldType ret
+                | None ->
+                    match Map.tryFind sqlName pgFunctions.Signatures with
+                    | Some overloads ->
+                        match SQL.findFunctionOverloads overloads sqlArgs with
+                        | None -> None
+                        | Some(_, ret) -> Some <| decompileFieldType ret
+                    | None -> None
+        | FEWindowFunc(name, args, _) ->
+            match Map.tryFind (SQL.SQLName <| string name) SQL.sqlKnownFunctions with
+            | Some overloads ->
+                let sqlArgs =
+                    args
+                    |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
+
+                match SQL.findFunctionOverloads overloads sqlArgs with
+                | None -> None
+                | Some(_, ret) -> Some <| decompileFieldType ret
+            | None -> None
+        | _ -> None
 
     let applyAlias (alias: EntityAlias) (results: SubqueryFields) : SubqueryFields =
         checkName alias.Name
@@ -2208,6 +2303,55 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 raisef QueryResolveException "Clashing names: %s" msg
 
             renameFields fieldNames results
+
+    let rewriteSingleResultSetFunctionSelect (query: ParsedSingleSelectExpr) : ParsedSingleSelectExpr =
+        let isSimpleSelectWithoutClauses =
+            not query.Distinct
+            && Option.isNone query.From
+            && Option.isNone query.Where
+            && Array.isEmpty query.GroupBy
+            && Array.isEmpty query.OrderLimit.OrderBy
+            && Option.isNone query.OrderLimit.Limit
+            && Option.isNone query.OrderLimit.Offset
+            && Map.isEmpty query.Attributes
+
+        if not isSimpleSelectWithoutClauses then
+            query
+        else
+            match query.Results with
+            | [| QRExpr({ Alias = outAlias
+                          Attributes = attrs
+                          Result = FEFunc(funcName, args) } as col) |] when
+                Map.containsKey funcName allowedTableFunctions && Map.isEmpty attrs
+                ->
+                let outName = Option.defaultValue funcName outAlias
+                let sourceAlias = OzmaQLName "__setfn"
+                let sourceEntity = { Schema = None; Name = sourceAlias }: EntityRef
+
+                let sourceField =
+                    { Entity = Some sourceEntity
+                      Name = outName }
+                    : FieldRef
+
+                let sourceRef: LinkedFieldRef =
+                    { Ref = VRColumn sourceField
+                      Path = [||]
+                      AsRoot = false }
+
+                let rewrittenCol = { col with Result = FERef sourceRef }
+
+                let rewrittenFrom: ParsedFromExpr =
+                    FTableExpr
+                        { Alias =
+                            { Name = sourceAlias
+                              Fields = Some [| outName |] }
+                          Lateral = false
+                          Expression = TETableFunc(funcName, args) }
+
+                { query with
+                    Results = [| QRExpr rewrittenCol |]
+                    From = Some rewrittenFrom }
+            | _ -> query
 
     let fromEntityMapping (ctx: Context) (isInner: bool) (entity: ParsedFromEntity) : FromEntityMappingInfo =
         let fromEntityId = nextFromEntityId ()
@@ -2305,12 +2449,90 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
           Entity = resolvedRef
           Id = fromEntityId }
 
-    let rec resolveResult (flags: SelectFlags) (ctx: Context) : ParsedQueryResult -> ResultInfo * ResolvedQueryResult =
+    let isWildcardInternalField (name: FieldName) = name = funMain
+
+    let matchesWildcardAlias (alias: EntityRef) (entity: EntityRef) =
+        alias.Name = entity.Name
+        && match alias.Schema with
+           | None -> true
+           | Some aliasSchema -> Some aliasSchema = entity.Schema
+
+    let wildcardFieldRefs (ctx: Context) (mAlias: EntityRef option) : FieldRef[] =
+        let mkInfo entityId entityRef fieldName =
+            {| EntityId = entityId
+               EntityRef = entityRef
+               FieldName = fieldName |}
+
+        let isAllowedEntity =
+            match mAlias with
+            | None -> (fun (_: EntityRef) -> true)
+            | Some alias -> matchesWildcardAlias alias
+
+        let canUseField
+            (info:
+                {| EntityId: FromEntityId
+                   EntityRef: EntityRef option
+                   FieldName: FieldName |})
+            =
+            Set.contains info.EntityId ctx.LocalEntities
+            && not (isWildcardInternalField info.FieldName)
+            && match info.EntityRef with
+               | None -> false
+               | Some entity -> isAllowedEntity entity
+
+        let wildcardInfoSeq =
+            ctx.FieldMaps
+            |> Seq.collect Map.toSeq
+            |> Seq.choose (function
+                | ({ Name = fieldName }, FVResolved info) -> Some(mkInfo info.EntityId info.Entity fieldName)
+                | (_, FVAmbiguous _) -> None)
+            |> Seq.filter canUseField
+            |> Seq.distinctBy (fun info -> (info.EntityId, info.FieldName))
+            |> Seq.sortBy (fun info -> (info.EntityId, string info.FieldName))
+            |> Seq.toArray
+
+        if Array.isEmpty wildcardInfoSeq then
+            match mAlias with
+            | Some alias -> raisef QueryResolveException "Unknown entity in wildcard SELECT: %O" alias
+            | None -> raisef QueryResolveException "Wildcard SELECT requires FROM clause"
+
+        wildcardInfoSeq
+        |> Array.map (fun info ->
+            { Entity = info.EntityRef
+              Name = info.FieldName }
+            : FieldRef)
+
+    let makeWildcardResult (fieldRef: FieldRef) : ParsedQueryResult =
+        let linkedRef =
+            { Ref = VRColumn fieldRef
+              Path = [||]
+              AsRoot = false }
+            : LinkedFieldRef
+
+        let result =
+            { Alias = None
+              Attributes = Map.empty
+              Result = FERef linkedRef }
+            : ParsedQueryColumnResult
+
+        QRExpr result
+
+    let rec resolveResult
+        (flags: SelectFlags)
+        (ctx: Context)
+        : ParsedQueryResult -> (ResultInfo * ResolvedQueryResult)[] =
         function
-        | QRAll alias -> raisef QueryResolveException "Wildcard SELECTs are not yet supported"
+        | QRAll alias ->
+            wildcardFieldRefs ctx alias
+            |> Array.map makeWildcardResult
+            |> Array.map (function
+                | QRExpr result ->
+                    let (exprInfo, newResult) = resolveResultColumn flags ctx result
+                    (exprInfo, QRExpr newResult)
+                | QRAll _ -> failwith "Impossible QRAll")
         | QRExpr result ->
             let (exprInfo, newResult) = resolveResultColumn flags ctx result
-            (exprInfo, QRExpr newResult)
+            [| (exprInfo, QRExpr newResult) |]
 
     and resolveResultColumn
         (flags: SelectFlags)
@@ -2697,6 +2919,16 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 let (typeCtxs, newE) = traverse outerTypeCtxs e
                 let newVals = Array.map (traverse outerTypeCtxs >> snd) vals
                 (emptyCondTypeContexts, FENotIn(newE, newVals))
+            | FEBetween(e, lo, hi) ->
+                let (_, newE) = traverse outerTypeCtxs e
+                let (_, newLo) = traverse outerTypeCtxs lo
+                let (_, newHi) = traverse outerTypeCtxs hi
+                (emptyCondTypeContexts, FEBetween(newE, newLo, newHi))
+            | FENotBetween(e, lo, hi) ->
+                let (_, newE) = traverse outerTypeCtxs e
+                let (_, newLo) = traverse outerTypeCtxs lo
+                let (_, newHi) = traverse outerTypeCtxs hi
+                (emptyCondTypeContexts, FENotBetween(newE, newLo, newHi))
             | FEInQuery(e, query) ->
                 let (typeCtxs, newE) = traverse outerTypeCtxs e
                 let newQuery = resolveQuery query
@@ -2713,6 +2945,10 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 let (typeCtxs, newE) = traverse outerTypeCtxs e
                 let (typeCtxs, newArr) = traverse outerTypeCtxs arr
                 (emptyCondTypeContexts, FEAll(newE, op, newArr))
+            | FEArrayIndex(arr, idx) ->
+                let (typeCtxs, newArr) = traverse outerTypeCtxs arr
+                let (typeCtxs, newIdx) = traverse outerTypeCtxs idx
+                (emptyCondTypeContexts, FEArrayIndex(newArr, newIdx))
             | FECast(e, typ) ->
                 let (typeCtxs, newE) = traverse outerTypeCtxs e
                 (emptyCondTypeContexts, FECast(newE, resolveCastFieldType typ))
@@ -2729,9 +2965,46 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 let newObj = Map.map (fun name -> traverse outerTypeCtxs >> snd) obj
                 (emptyCondTypeContexts, FEJsonObject newObj)
             | FEFunc(name, args) ->
+                checkFunctionAllowed name
                 let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
+
+                if name = currentThemeFunction || name = nowFunction then
+                    exprInfo <-
+                        { exprInfo with
+                            Flags =
+                                { exprInfo.Flags with
+                                    HasArguments = true } }
+
                 (emptyCondTypeContexts, FEFunc(name, newArgs))
-            | FEAggFunc(name, args) ->
+            | FEWindowFunc(name, args, window) ->
+                checkFunctionAllowed name
+
+                exprInfo <-
+                    { exprInfo with
+                        Flags =
+                            { exprInfo.Flags with
+                                HasAggregates = true } }
+
+                let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
+                let newPartitionBy = Array.map (traverse outerTypeCtxs >> snd) window.PartitionBy
+
+                let newOrderBy =
+                    Array.map
+                        (fun (ord: WindowOrderColumn<EntityRef, LinkedFieldRef>) ->
+                            { Expr = traverse outerTypeCtxs ord.Expr |> snd
+                              Order = ord.Order
+                              Nulls = ord.Nulls }
+                            : WindowOrderColumn<EntityRef, LinkedBoundFieldRef>)
+                        window.OrderBy
+
+                (emptyCondTypeContexts,
+                 FEWindowFunc(
+                     name,
+                     newArgs,
+                     { PartitionBy = newPartitionBy
+                       OrderBy = newOrderBy }
+                 ))
+            | FEAggFunc(name, args, filter) ->
                 exprInfo <-
                     { exprInfo with
                         Flags =
@@ -2739,10 +3012,14 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                                 HasAggregates = true } }
 
                 let newArgs = mapAggExpr (traverse outerTypeCtxs >> snd) args
-                (emptyCondTypeContexts, FEAggFunc(name, newArgs))
+                let newFilter = Option.map (traverse outerTypeCtxs >> snd) filter
+                (emptyCondTypeContexts, FEAggFunc(name, newArgs, newFilter))
             | FESubquery query ->
                 let newQuery = resolveQuery query
                 (emptyCondTypeContexts, FESubquery newQuery)
+            | FEExists query ->
+                let newQuery = resolveQuery query
+                (emptyCondTypeContexts, FEExists newQuery)
 
         let typeContexts =
             { Map = ctx.Types
@@ -3069,6 +3346,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
         (flags: SelectFlags)
         (query: ParsedSingleSelectExpr)
         : SubqueryInfo * ResolvedSingleSelectExpr =
+        let query = rewriteSingleResultSetFunctionSelect query
+
         if flags.NoAttributes && not (Map.isEmpty query.Attributes) then
             raisef QueryResolveException "Attributes are not allowed in query expressions"
 
@@ -3104,7 +3383,7 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
         let (orderLimitInfo, orderLimit) = resolveOrderLimitClause ctx query.OrderLimit
         exprInfo <- unionSubqueryExprInfo exprInfo (resolvedToSubqueryExprInfo orderLimitInfo)
 
-        let rawResults = Array.map (resolveResult flags ctx) query.Results
+        let rawResults = query.Results |> Array.collect (resolveResult flags ctx)
 
         let hasAggregates =
             Array.exists (fun (info: ResultInfo, expr) -> info.ExprInfo.Flags.HasAggregates) rawResults
@@ -3137,10 +3416,11 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         let newQuery =
             { Attributes = attributes
+              Results = results
+              Distinct = query.Distinct
               From = qFrom
               Where = qWhere
               GroupBy = qGroupBy
-              Results = results
               OrderLimit = orderLimit
               Extra = ObjectMap.singleton extra }
 
@@ -3211,6 +3491,77 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
                     let fromInfo = unionFromExprInfo fromInfo myFromInfo
                     (fromInfo, TESelect newQ)
+                | TETableFunc(funcName, args) ->
+                    checkFunctionAllowed funcName
+
+                    let sqlFuncName = SQL.SQLName <| string funcName
+
+                    let mutable argsInfo = emptySubqueryExprInfo
+
+                    let newArgs =
+                        Array.map
+                            (fun arg ->
+                                let (info, newArg) = resolveFieldExpr localCtx arg
+
+                                if info.Info.Flags.HasAggregates then
+                                    raisef
+                                        QueryResolveException
+                                        "Cannot use aggregate functions in table function arguments"
+
+                                argsInfo <- unionSubqueryExprInfo argsInfo (resolvedToSubqueryExprInfo info.Info)
+                                newArg)
+                            args
+
+                    let fieldName =
+                        match tab.Alias.Fields with
+                        | None -> funcName
+                        | Some [| name |] -> name
+                        | Some fields ->
+                            raisef
+                                QueryResolveException
+                                "Table function alias must define exactly one column, got %i"
+                                (Array.length fields)
+
+                    let returnType =
+                        let sqlArgs =
+                            newArgs
+                            |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
+
+                        match Map.tryFind sqlFuncName SQL.sqlKnownFunctions with
+                        | None -> None
+                        | Some overloads ->
+                            match SQL.findFunctionOverloads overloads sqlArgs with
+                            | None ->
+                                raisef
+                                    QueryResolveException
+                                    "Couldn't deduce table function overload: %O(%s)"
+                                    funcName
+                                    (newArgs |> Seq.map string |> String.concat ", ")
+                            | Some(_, ret) -> Some <| decompileFieldType ret
+
+                    let fieldsMap =
+                        Map.singleton
+                            fieldName
+                            { Bound = None
+                              Type = returnType
+                              FieldAttributes = Set.empty }
+
+                    let mappingRef = { Schema = None; Name = tab.Alias.Name }: EntityRef
+                    let newMapping = fieldsToFieldMapping fromEntityId (Some mappingRef) None fieldsMap
+
+                    let entityInfo =
+                        { Schema = None
+                          EntityAttributes = Set.empty
+                          Id = fromEntityId }
+
+                    let myFromInfo =
+                        { Entities = Map.singleton tab.Alias.Name entityInfo
+                          Fields = newMapping
+                          ExprInfo = argsInfo
+                          Types = Map.empty }
+
+                    let fromInfo = unionFromExprInfo fromInfo myFromInfo
+                    (fromInfo, TETableFunc(funcName, newArgs))
                 | TEDomain(fieldRef, flags) ->
                     let (info, newRef) = resolveReference localCtx Map.empty fieldRef
 
@@ -3285,7 +3636,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
             let isInner1 =
                 match join.Type with
                 | Left
-                | Inner -> isInner
+                | Inner
+                | Cross -> isInner
                 | _ -> false
 
             let (infoA, newA) = resolveFromExpr ctx fromInfo isInner1 flags join.A
@@ -3293,26 +3645,42 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
             let isInner2 =
                 match join.Type with
                 | Right
-                | Inner -> isInner
+                | Inner
+                | Cross -> isInner
                 | _ -> false
 
-            let (infoB, newB) = resolveFromExpr ctx infoA isInner2 flags join.B
+            let (infoB, newB) =
+                try
+                    resolveFromExpr ctx infoA isInner2 flags join.B
+                with :? QueryResolveException as e when join.Type = Cross && e.Message.StartsWith("Unknown field:") ->
+                    match join.B with
+                    | FTableExpr tab when not tab.Lateral ->
+                        let lateralTab = { tab with Lateral = true }
+                        resolveFromExpr ctx infoA isInner2 flags (FTableExpr lateralTab)
+                    | _ -> reraise ()
 
             let localCtx = addFromToContext infoB ctx
-            let (innerInfo, newFieldExpr) = resolveFieldExpr localCtx join.Condition
 
-            if innerInfo.Info.Flags.HasAggregates then
-                raisef QueryResolveException "Cannot use aggregate functions in join expression"
+            let (retInfo, newCondition) =
+                match join.Condition with
+                | None -> (infoB, None)
+                | Some condition ->
+                    let (innerInfo, newFieldExpr) = resolveFieldExpr localCtx condition
 
-            let retInfo =
-                { infoB with
-                    ExprInfo = unionSubqueryExprInfo infoB.ExprInfo (resolvedToSubqueryExprInfo innerInfo.Info) }
+                    if innerInfo.Info.Flags.HasAggregates then
+                        raisef QueryResolveException "Cannot use aggregate functions in join expression"
+
+                    let info =
+                        { infoB with
+                            ExprInfo = unionSubqueryExprInfo infoB.ExprInfo (resolvedToSubqueryExprInfo innerInfo.Info) }
+
+                    (info, Some newFieldExpr)
 
             let newJoin =
                 { Type = join.Type
                   A = newA
                   B = newB
-                  Condition = newFieldExpr }
+                  Condition = newCondition }
 
             (retInfo, FJoin newJoin)
 
@@ -3746,6 +4114,7 @@ and private relabelBoundAttribute (attr: ResolvedBoundAttribute) : ResolvedBound
 and private relabelSingleSelectExpr (select: ResolvedSingleSelectExpr) : ResolvedSingleSelectExpr =
     { Attributes = Map.map (fun name -> relabelAttribute) select.Attributes
       Results = Array.map relabelQueryResult select.Results
+      Distinct = select.Distinct
       From = Option.map relabelFromExpr select.From
       Where = Option.map relabelFieldExpr select.Where
       GroupBy = Array.map relabelFieldExpr select.GroupBy
@@ -3755,6 +4124,7 @@ and private relabelSingleSelectExpr (select: ResolvedSingleSelectExpr) : Resolve
 and private relabelTableExpr: ResolvedTableExpr -> ResolvedTableExpr =
     function
     | TESelect subsel -> TESelect <| relabelSelectExpr subsel
+    | TETableFunc(name, args) -> TETableFunc(name, Array.map relabelFieldExpr args)
     | TEDomain(dom, flags) -> TEDomain(dom, flags)
     | TEFieldDomain(entity, field, flags) -> TEFieldDomain(entity, field, flags)
     | TETypeDomain(ftype, flags) -> TETypeDomain(ftype, flags)
@@ -3773,7 +4143,7 @@ and private relabelFromExpr: ResolvedFromExpr -> ResolvedFromExpr =
             { Type = join.Type
               A = relabelFromExpr join.A
               B = relabelFromExpr join.B
-              Condition = relabelFieldExpr join.Condition }
+              Condition = Option.map relabelFieldExpr join.Condition }
 
 and private relabelFieldExpr (expr: ResolvedFieldExpr) : ResolvedFieldExpr =
     let mapper =
