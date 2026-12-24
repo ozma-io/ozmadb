@@ -23,3 +23,9 @@ project.lock.json
 out/
 
 .fake
+
+# Python test harness
+tests/introspection/.venv/
+tests/introspection/.server/
+.pytest_cache/
+__pycache__/
