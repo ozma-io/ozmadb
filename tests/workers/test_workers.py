@@ -248,3 +248,50 @@ def test_muted_events_do_not_leak_into_other_requests(client):
 
     query = "select id from public.events where type = 'writeEvent'"
     wait_for(lambda: len(rows(client, query)) >= 20)
+
+
+def read_query(client, query, **chunk):
+    """Runs a query as the limited role. Queries from actions are trusted, so it has to come from the HTTP API."""
+    role = {"schema": SCHEMA, "name": "limited"}
+    body = {"query": query, "args": {}, "chunk": chunk, "pretendRole": role}
+    return client.post("/views/anonymous/entries", json=body)
+
+
+def result_rows(resp):
+    return [[v["value"] for v in row["values"]] for row in check(resp)["result"]["rows"]]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "schema_to_xml('worker_test', true, false, '')::string",
+        "table_to_xml('worker_test.secrets', true, false, '')::string",
+        "query_to_xml('select 1', true, false, '')::string",
+        "pg_read_file('PG_VERSION')",
+        "current_setting('server_version')",
+        "no_such_function(1)",
+    ],
+)
+def test_roles_cannot_call_unsafe_functions(client, call):
+    query = f"select {call} as x"
+    # The compiled query must not be reused from an earlier privileged request.
+    client.get("/views/anonymous/entries", params={"__query": query})
+    resp = read_query(client, query)
+    assert resp.status_code != 200
+    assert "not allowed" in resp.text or "privileged" in resp.text
+
+    where = {"arguments": {}, "expression": f"{call} is not null"}
+    resp = read_query(client, f"select name from {SCHEMA}.secrets", where=where)
+    assert resp.status_code != 200
+
+
+def test_roles_can_call_safe_functions(client):
+    query = "select md5('a') as a, concat('a', 'b') as b, coalesce(null, trim(' c ')) as c, upper('d') as d"
+    assert result_rows(read_query(client, query))[0][1:] == ["ab", "c", "D"]
+
+
+def test_single_row_attributes_respect_permissions(client):
+    query = f"with a as (select name from {SCHEMA}.secrets) select @total = (select count(1) from a), name from a"
+    resp = read_query(client, query, limit=1)
+    assert result_rows(resp) == [["mine"]]
+    assert str(resp.json()["result"]["attributes"]["total"]) == "1"
